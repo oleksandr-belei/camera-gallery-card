@@ -796,7 +796,10 @@ class CameraGalleryCard extends LitElement {
     };
 
     this._mediaClient = new MediaSourceClient({
-      onChange: () => {
+      onChange: (genericRefresh) => {
+        if (genericRefresh && this._isCurrentGallerySelection(this._lastGallerySelection)) {
+          this._refreshGallerySelection = this._lastGallerySelection;
+        }
         // Audit-fix #1: object detection caches `src → ObjectFilter`. When
         // the media client re-resolves a media-source ID the recorded
         // title/mime can change, so any cached detection must be flushed
@@ -805,7 +808,6 @@ class CameraGalleryCard extends LitElement {
         this._pipeline?.invalidate();
         this.requestUpdate();
       },
-      getDtOpts: () => this._dtOpts,
       resolveItemMs: (src) => this._pipeline?.resolveItemMs(src) ?? null,
     });
     this._combinedClient = new CombinedSourceClient(this._sensorClient, this._mediaClient);
@@ -864,13 +866,18 @@ class CameraGalleryCard extends LitElement {
     });
   }
 
+  _onMediaVisibilityChange = () => {
+    if (this._mediaClient.usesGenericRefresh()) this._startMediaPoll();
+  };
+
   _startMediaPoll() {
     this._stopMediaPoll();
     if (this.config?.source_mode !== "media" && this.config?.source_mode !== "combined") return;
-    this._mediaClient.ensureLoaded();
+    if (this._mediaClient.usesGenericRefresh() && document.hidden) return;
+    void this._mediaClient.ensureLoaded(this._selectedDay);
     this._mediaPollInterval = setInterval(() => {
-      this._mediaClient.invalidate();
-      this._mediaClient.ensureLoaded();
+      if (!this._mediaClient.usesGenericRefresh()) this._mediaClient.invalidate();
+      void this._mediaClient.ensureLoaded(this._selectedDay);
     }, 30_000);
   }
 
@@ -897,6 +904,7 @@ class CameraGalleryCard extends LitElement {
     window.addEventListener("keydown", this._onPtzKeyDown);
     window.addEventListener("keyup", this._onPtzKeyUp);
     document.addEventListener("visibilitychange", this._onPtzVisibilityChange);
+    document.addEventListener("visibilitychange", this._onMediaVisibilityChange);
     // Capture phase so every tap or key press on the card counts, including
     // ones a control stops from bubbling.
     this.addEventListener("pointerdown", this._onCardInteraction, true);
@@ -946,6 +954,7 @@ class CameraGalleryCard extends LitElement {
     // the camera spinning.
     this._stopPtzHold();
     document.removeEventListener("visibilitychange", this._onPtzVisibilityChange);
+    document.removeEventListener("visibilitychange", this._onMediaVisibilityChange);
 
     this._bulkHintTimer = null;
 
@@ -1014,6 +1023,7 @@ class CameraGalleryCard extends LitElement {
       }
       // Fire-and-forget: subscribe to HA's Frigate event push stream.
       this._subscribeFrigateEvents();
+      if (this.isConnected && this._mediaClient.usesGenericRefresh()) this._startMediaPoll();
       this.requestUpdate();
       return;
     }
@@ -1128,6 +1138,53 @@ class CameraGalleryCard extends LitElement {
 
   // ─── Generic helpers ───────────────────────────────────────────────
 
+  _isCurrentGallerySelection(selection) {
+    return selection && selection.index === this._selectedIndex &&
+      selection.day === this._selectedDay && selection.view === this._viewMode &&
+      selection.objects === this._objectFilters && selection.favorites === this._filterFavorites &&
+      selection.video === this._filterVideo && selection.image === this._filterImage;
+  }
+
+  _gallerySelection(filtered, base) {
+    const anchor = this._refreshGallerySelection;
+    if (this._isCurrentGallerySelection(anchor)) {
+      if (anchor.removed) return { selected: "", idx: -1 };
+      const at = filtered.findIndex((item) => item.src === anchor.src);
+      if (at >= 0) this._selectedIndex = at;
+      else if (anchor.activeDay === base.activeDay || this._previewVideoEl || this._previewOpen) {
+        // Keep a clip that moved beyond the thumbnail cap or out of the
+        // rolling day. An authoritative removal stops the old preview.
+        const selected = base.rawItems.some((item) => item.src === anchor.src) ? anchor.src : "";
+        if (!selected) anchor.removed = true;
+        return { selected, idx: -1 };
+      }
+    }
+    this._refreshGallerySelection = null;
+    if (!filtered.length || (this._selectedIndex ?? 0) >= filtered.length) this._selectedIndex = 0;
+    const idx = Math.max(this._selectedIndex ?? 0, 0);
+    const selected = filtered[idx]?.src || "";
+    if (this._mediaClient.usesGenericRefresh()) {
+      this._lastGallerySelection = selected ? {
+        src: selected,
+        index: this._selectedIndex,
+        day: this._selectedDay,
+        activeDay: base.activeDay,
+        view: this._viewMode,
+        objects: this._objectFilters,
+        favorites: this._filterFavorites,
+        video: this._filterVideo,
+        image: this._filterImage,
+        removed: false,
+      } : null;
+    }
+    return { selected, idx };
+  }
+
+  _filterGalleryItems(items) {
+    return items.filter((item) => this._matchesTypeFilter(item.src) &&
+      (!this._filterFavorites || this._favorites.has(item.src)));
+  }
+
   _syncPreviewPlaybackFromState() {
     if (!this._hass || !this.config) return;
 
@@ -1135,23 +1192,19 @@ class CameraGalleryCard extends LitElement {
     const base = this._pipeline.getBaseList();
 
     if (!base.rawItems.length) {
+      if (this._isCurrentGallerySelection(this._refreshGallerySelection)) {
+        this._refreshGallerySelection.removed = true;
+      }
       this._clearPreviewVideoHostPlayback();
       return;
     }
 
+    const genericRefresh = this._mediaClient.usesGenericRefresh();
     const filtered = this._visibleGalleryItems(base.objFiltered);
 
-    if (!filtered.length) {
-      this._clearPreviewVideoHostPlayback();
-      return;
-    }
-
-    const idx = Math.min(
-      Math.max(this._selectedIndex ?? 0, 0),
-      Math.max(0, filtered.length - 1)
-    );
-
-    const selected = filtered[idx]?.src || "";
+    const selected = genericRefresh
+      ? this._gallerySelection(filtered, base).selected
+      : filtered[Math.min(Math.max(this._selectedIndex ?? 0, 0), filtered.length - 1)]?.src || "";
     if (!selected) {
       this._clearPreviewVideoHostPlayback();
       return;
@@ -4762,6 +4815,7 @@ class CameraGalleryCard extends LitElement {
     const list = this._injectExpandedClusterMembers(items);
     const idx = list.findIndex((it) => it.src === src);
     if (idx < 0) return;
+    this._refreshGallerySelection = null;
     this._selectedIndex = idx;
     this._previewOpen = true;
     this._hybridClipOpen = true;
@@ -4844,6 +4898,7 @@ class CameraGalleryCard extends LitElement {
     }
     // Switch the day the drawer lists, mirroring the date-picker's reset so
     // the filtered list + any later gallery view stay consistent.
+    this._refreshGallerySelection = null;
     this._selectedDay = day;
     this._selectedIndex = 0;
     this._pendingScrollToI = null;
@@ -4957,6 +5012,7 @@ class CameraGalleryCard extends LitElement {
                 <button
                   class="live-picker-item ${isSel ? "on" : ""}"
                   @click=${() => {
+                    this._refreshGallerySelection = null;
                     this._selectedDay = day;
                     this._selectedIndex = 0;
                     this._pendingScrollToI = null;
@@ -5878,11 +5934,6 @@ class CameraGalleryCard extends LitElement {
     return this._injectExpandedClusterMembers(filtered.slice(0, cap));
   }
 
-  _filterGalleryItems(items) {
-    return items.filter((item) => this._matchesTypeFilter(item.src) &&
-      (!this._filterFavorites || this._favorites.has(item.src)));
-  }
-
   _currentFilteredItems() {
     const usingMediaSource = this.config?.source_mode === "media" || this.config?.source_mode === "combined";
     const base = this._computeBaseList();
@@ -6002,6 +6053,7 @@ class CameraGalleryCard extends LitElement {
     const next = stepDay(activeDay ?? null, delta, days ?? []);
     if (next === null) return;
 
+    this._refreshGallerySelection = null;
     this._selectedDay = next;
     this._selectedIndex = 0;
     this._pendingScrollToI = null;
@@ -6529,6 +6581,8 @@ class CameraGalleryCard extends LitElement {
   // ─── Lifecycle / config ───────────────────────────────────────────
 
   setConfig(config) {
+    this._refreshGallerySelection = null;
+    this._lastGallerySelection = null;
     const prevConfig = this.config ? { ...this.config } : null;
 
     // A reconfigure (not the card's initial setConfig, which happens before
@@ -6757,6 +6811,7 @@ class CameraGalleryCard extends LitElement {
     const base = this._computeBaseList();
 
     if (base.rawItems.length) {
+      const genericRefresh = this._mediaClient.usesGenericRefresh();
       const cap = this.config?.max_media ?? DEFAULT_MAX_MEDIA;
       const filtered = this._visibleGalleryItems(base.objFiltered);
       const thumbRenderLimit = this._getThumbRenderLimit(cap, usingMediaSource);
@@ -6770,6 +6825,7 @@ class CameraGalleryCard extends LitElement {
       // user off a clip they navigated to themselves.
       if (this._pendingUrlGallerySelectNewest) {
         this._pendingUrlGallerySelectNewest = false;
+        this._refreshGallerySelection = null;
         if (filtered.length) {
           const sortOrder = String(this.config?.thumb_sort_order || "newest").toLowerCase().trim();
           this._selectedIndex = sortOrder === "oldest" ? filtered.length - 1 : 0;
@@ -6781,11 +6837,13 @@ class CameraGalleryCard extends LitElement {
         }
       }
 
-      const idx = filtered.length
+      const index = filtered.length
         ? Math.min(Math.max(this._selectedIndex ?? 0, 0), filtered.length - 1)
         : 0;
 
-      const selected = filtered.length ? filtered[idx]?.src : "";
+      const { idx, selected } = genericRefresh
+        ? this._gallerySelection(filtered, base)
+        : { idx: index, selected: filtered[index]?.src || "" };
       this._syncCurrentMedia(selected);
 
       this._scheduleVisibleMediaWork(selected, filtered, idx, usingMediaSource);
@@ -6933,15 +6991,7 @@ class CameraGalleryCard extends LitElement {
     const filtered = this._visibleGalleryItems(objFiltered);
     const noResultsForFilter = !filtered.length && !galleryLoading;
 
-    if (!filtered.length) this._selectedIndex = 0;
-    else if ((this._selectedIndex ?? 0) >= filtered.length)
-      this._selectedIndex = 0;
-
-    const idx = filtered.length
-      ? Math.min(Math.max(this._selectedIndex ?? 0, 0), filtered.length - 1)
-      : 0;
-
-    const selected = filtered.length ? filtered[idx]?.src : "";
+    const { idx, selected } = this._gallerySelection(filtered, base);
 
     const thumbRenderLimit = this._getThumbRenderLimit(cap, usingMediaSource);
 
@@ -7718,7 +7768,7 @@ class CameraGalleryCard extends LitElement {
                           }
 
                           if (this.config?.clean_mode) {
-                            if (it.i === this._selectedIndex) {
+                            if (it.i === idx) {
                               this._previewOpen = !this._previewOpen;
                             } else {
                               this._previewOpen = true;
@@ -7736,6 +7786,7 @@ class CameraGalleryCard extends LitElement {
                           }
 
                           this._pendingScrollToI = it.i;
+                          this._refreshGallerySelection = null;
                           this._selectedIndex = it.i;
                           this.requestUpdate();
                         }}
@@ -7918,6 +7969,7 @@ class CameraGalleryCard extends LitElement {
               <button
                 class="segbtn ${isToday ? "on" : ""}"
                 @click=${() => {
+                  this._refreshGallerySelection = null;
                   this._selectedDay = newestDay;
                   this._selectedIndex = 0;
                   this._pendingScrollToI = null;

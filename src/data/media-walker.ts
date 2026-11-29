@@ -6,8 +6,7 @@
  *
  * Lifecycle parallel to {@link SensorSourceClient}:
  *   - constructor — wire the `onChange` callback the card uses for
- *     `requestUpdate()`, plus optional `getDtOpts` / `resolveItemMs`
- *     callbacks the snapshot-pair logic needs.
+ *     `requestUpdate()`, plus optional `resolveItemMs` for snapshot pairing.
  *   - `setHass(hass)` — called from every hass setter.
  *   - `load(config)` — called from setConfig; invalidates caches when
  *     roots / `frigate_url` / `path_datetime_format` change.
@@ -33,7 +32,6 @@ import type { CardItem } from "../types/media-item";
 import type { HomeAssistant } from "../types/hass";
 import type { MediaSourceItem } from "../types/media-source";
 import {
-  FRIGATE_SNAPSHOTS_ROOT,
   FRIGATE_URI_PREFIX,
   type FrigateEvent,
   fetchFrigateEvents,
@@ -44,14 +42,13 @@ import {
   mapFrigateEventToItem,
 } from "../util/frigate";
 import { fnv1aHash } from "../util/hash";
-import { dayKeyFromMs, type DatetimeOptions, dtMsFromSrc, extractDayKey } from "./datetime-parsing";
+import { type BrowseFn, type Calendar } from "./media-tree";
 import {
-  type BrowseFn,
-  type Calendar,
-  type CalendarEntry,
-  discoverTree,
-  loadDay,
-} from "./media-tree";
+  GenericMediaRefresh,
+  sameItems,
+  UNDATED_BUCKET,
+  type MediaRefreshScope,
+} from "./generic-media-refresh";
 import { clusterFrigateEventsGrouped } from "./event-cluster";
 import { dedupeByRelPath, pairMediaSourceThumbnails } from "./pairing";
 import { parsePathFormat, type PathFormat } from "./path-format";
@@ -110,14 +107,10 @@ interface MediaSourceState {
 
 export interface MediaSourceClientOptions {
   /** Fired after a load that mutates `list` or `urlCache` so the card can `requestUpdate()`. */
-  onChange?: (() => void) | undefined;
-  /** Provider for the parser options the snapshot-pair sort needs. Read each access. */
-  getDtOpts?: (() => DatetimeOptions) | undefined;
+  onChange?: ((genericRefresh?: boolean) => void) | undefined;
   /** Resolve a video's authoritative ms (sensor/Frigate event-id). Only used by snapshot pairing. */
   resolveItemMs?: ((src: string) => number | null) | undefined;
 }
-
-const DEFAULT_GET_DT_OPTS = (): DatetimeOptions => ({ pathFormat: "" });
 
 /** `true` for any media-source URI (`media-source://…`). */
 export function isMediaSourceId(v: unknown): boolean {
@@ -138,138 +131,6 @@ export function keyFromRoots(rootsArr: readonly string[] | null | undefined): st
 const ENSURE_LOADED_FRESHNESS_MS = 30_000;
 const BROWSE_CACHE_TTL_MS = 60 * 60 * 1000;
 const RESOLVE_TIMEOUT_MS = 12_000;
-
-/**
- * Sentinel bucket key for items that don't match the configured format.
- * They still show in the gallery (legacy parity — when no day is selected
- * they render alongside dated items), but the day-picker excludes this key
- * via `getDays()`.
- */
-const UNDATED_BUCKET = "__cgc_undated__";
-
-// ─── Persistent calendar + day caches ─────────────────────────────────
-// Calendar entries are tiny (folder names + ids) so we hold them long.
-// Per-day file lists are larger and shorter-lived.
-const CALENDAR_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6h
-const CALENDAR_CACHE_REFRESH_AFTER_MS = 60 * 60 * 1000; // 1h
-const DAY_CACHE_TTL_MS = 30 * 60 * 1000; // 30m
-const DAY_CACHE_REFRESH_AFTER_MS = 5 * 60 * 1000; // 5m
-
-interface PersistedCalendarEntry {
-  leafId: string;
-  leafName: string;
-  dayKey: string;
-}
-interface PersistedCalendar {
-  ts: number;
-  byDay: Array<[string, PersistedCalendarEntry[]]>;
-  days: string[];
-}
-interface PersistedDay {
-  ts: number;
-  items: MsItem[];
-}
-
-function saveCalendarToStorage(key: string, calendar: Calendar): void {
-  try {
-    const persistable: PersistedCalendar = {
-      ts: Date.now(),
-      byDay: Array.from(calendar.byDay.entries()).map(
-        ([dayKey, entries]) => [dayKey, entries.map((e) => ({ ...e }))] as const
-      ) as PersistedCalendar["byDay"],
-      days: [...calendar.days],
-    };
-    localStorage.setItem(key, JSON.stringify(persistable));
-  } catch {
-    /* quota or unavailable storage — silent */
-  }
-}
-
-function loadCalendarFromStorage(key: string): { calendar: Calendar; ts: number } | null {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const entry = JSON.parse(raw) as PersistedCalendar | null;
-    if (!entry || !Array.isArray(entry.byDay) || !Array.isArray(entry.days)) return null;
-    if (Date.now() - (entry.ts ?? 0) > CALENDAR_CACHE_TTL_MS) return null;
-    const byDay = new Map<string, readonly CalendarEntry[]>();
-    for (const [dayKey, entries] of entry.byDay) {
-      if (typeof dayKey !== "string" || !Array.isArray(entries)) continue;
-      byDay.set(
-        dayKey,
-        entries.filter((e): e is CalendarEntry => !!e?.leafId)
-      );
-    }
-    return { calendar: { byDay, days: entry.days }, ts: entry.ts };
-  } catch {
-    return null;
-  }
-}
-
-function saveDayToStorage(key: string, items: readonly MsItem[]): void {
-  try {
-    const persistable: PersistedDay = { ts: Date.now(), items: [...items] };
-    localStorage.setItem(key, JSON.stringify(persistable));
-  } catch {
-    /* quota or unavailable storage — silent */
-  }
-}
-
-/**
- * Schedule a deferred day-cache write. Days can be hundreds of KB once
- * stringified, so blocking the render task on this write is wasteful —
- * the user-visible state updated synchronously before this fires, and
- * the localStorage entry only matters on the *next* page load. Prefers
- * `requestIdleCallback` (browser-idle time after paint), falls back to
- * `setTimeout(0)` on hosts that don't ship it (older Safari).
- */
-type IdleCb = (cb: () => void, opts?: { timeout: number }) => unknown;
-/** Pending deferred writes, keyed by storage key. Last-write-wins inside
- * the idle window — if the same day is reloaded before the idle callback
- * fires, the stale snapshot gets dropped. Bounds the write burst when
- * the user navigates many days quickly. */
-const deferredWrites: Map<string, readonly MsItem[]> = new Map();
-let deferredFlushScheduled = false;
-
-const flushDeferred = (): void => {
-  deferredFlushScheduled = false;
-  for (const [key, snapshot] of deferredWrites) {
-    saveDayToStorage(key, snapshot);
-  }
-  deferredWrites.clear();
-};
-
-const deferLsWrite = (key: string, items: readonly MsItem[]): void => {
-  // Deep-clone the items so a later in-place mutation (e.g. a re-sort
-  // of the same `dayCache.set` array on background refresh) doesn't
-  // poison the snapshot we'll persist.
-  const snapshot: readonly MsItem[] = items.map((it) => ({ ...it }));
-  deferredWrites.set(key, snapshot);
-  if (deferredFlushScheduled) return;
-  deferredFlushScheduled = true;
-  const ric: IdleCb | undefined =
-    typeof globalThis !== "undefined"
-      ? (globalThis as { requestIdleCallback?: IdleCb }).requestIdleCallback
-      : undefined;
-  if (typeof ric === "function") {
-    ric(flushDeferred, { timeout: 1000 });
-  } else {
-    setTimeout(flushDeferred, 0);
-  }
-};
-
-function loadDayFromStorage(key: string): { items: MsItem[]; ts: number } | null {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const entry = JSON.parse(raw) as PersistedDay | null;
-    if (!entry || !Array.isArray(entry.items)) return null;
-    if (Date.now() - (entry.ts ?? 0) > DAY_CACHE_TTL_MS) return null;
-    return { items: entry.items, ts: entry.ts };
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Stateful media-source client. See module docstring.
@@ -307,8 +168,9 @@ export class MediaSourceClient {
 
   private _hass: HomeAssistant | null = null;
   private _config: CameraGalleryCardConfig | null = null;
-  private readonly _onChange?: (() => void) | undefined;
-  private readonly _getDtOpts: () => DatetimeOptions;
+  private readonly _onChange?: ((genericRefresh?: boolean) => void) | undefined;
+  private _generic: GenericMediaRefresh | null = null;
+  private _publishedFrigateItems: MsItem[] = [];
   private readonly _resolveItemMs: ((src: string) => number | null) | undefined;
   /**
    * Monotonically increasing generation counter. Incremented on
@@ -339,7 +201,6 @@ export class MediaSourceClient {
 
   constructor(opts: MediaSourceClientOptions = {}) {
     this._onChange = opts.onChange;
-    this._getDtOpts = opts.getDtOpts ?? DEFAULT_GET_DT_OPTS;
     this._resolveItemMs = opts.resolveItemMs;
   }
 
@@ -388,6 +249,9 @@ export class MediaSourceClient {
    * so an in-flight `ensureLoaded` from a prior generation drops results. */
   clearForNewRoots(): void {
     this._loadGeneration++;
+    this._generic?.dispose();
+    this._generic = null;
+    this._publishedFrigateItems = [];
     this.state.key = "";
     this.setList([]);
     this.state.loadedAt = 0;
@@ -704,12 +568,46 @@ export class MediaSourceClient {
 
   // ─── Orchestrator + helpers ──────────────────────────────────────
 
+  private _usesFrigateDirect(config: CameraGalleryCardConfig): boolean {
+    return (
+      !!config.frigate_url &&
+      !!config.media_sources?.some(isFrigateRoot) &&
+      (!this.state.frigateApiFailed ||
+        Date.now() - (this.state.frigateApiFailedAt ?? 0) >= FRIGATE_API_RETRY_AFTER_MS)
+    );
+  }
+
+  private _genericRoots(): readonly string[] {
+    const config = this._config;
+    if (
+      !config ||
+      (config.source_mode !== "media" && config.source_mode !== "combined") ||
+      !Array.isArray(config.media_sources) ||
+      config.media_sources.some(isReolinkRoot) ||
+      this._usesFrigateDirect(config)
+    )
+      return [];
+    return config.media_sources.filter((root) => !isFrigateRoot(root));
+  }
+
+  usesGenericRefresh(): boolean {
+    return this._genericRoots().length > 0;
+  }
+
+  /** Scoped revalidation after an external change has completed. */
+  refreshGeneric(scope: MediaRefreshScope = {}): Promise<void> {
+    const roots = this._genericRoots();
+    const format = this._getCompiledPathFormat();
+    if (!this._hass || !roots.length || !format) return Promise.resolve();
+    return this._getGeneric(roots, format).refresh(scope);
+  }
+
   /**
    * Public orchestrator. Decides between Frigate REST direct path and the
    * recursive `media_source/browse_media` walk. Called from poll + Frigate
    * event push + after setConfig.
    */
-  async ensureLoaded(): Promise<void> {
+  async ensureLoaded(activeDay?: string): Promise<void> {
     const config = this._config;
     const hass = this._hass;
     if (!hass || !config) return;
@@ -717,13 +615,8 @@ export class MediaSourceClient {
     const roots = Array.isArray(config.media_sources) ? config.media_sources : [];
     if (!roots.length) return;
 
-    const frigateUrl = config.frigate_url;
-    const failedRecently =
-      !!this.state.frigateApiFailed &&
-      Date.now() - (this.state.frigateApiFailedAt ?? 0) < FRIGATE_API_RETRY_AFTER_MS;
-
-    if (frigateUrl && roots.some(isFrigateRoot) && !failedRecently) {
-      await this._loadFrigateApiPath(frigateUrl, config);
+    if (config.frigate_url && this._usesFrigateDirect(config)) {
+      await this._loadFrigateApiPath(config.frigate_url, config);
       return;
     }
 
@@ -744,9 +637,11 @@ export class MediaSourceClient {
     // API's recent-failure flag. Otherwise a transient REST failure (wrong
     // URL, network blip, CORS) takes the WS fallback offline too, leaving
     // the gallery empty for FRIGATE_API_RETRY_AFTER_MS.
+    const gen = this._loadGeneration;
     let frigateItems: MsItem[] = [];
     if (frigateRoots.length > 0) {
       frigateItems = await this._fetchFrigateWsItems(frigateRoots, config);
+      if (this._isStale(gen)) return;
     }
     // Persist for the lifetime of this load so subsequent `_refreshList`
     // calls (from day navigation) can re-merge Frigate items. Reset to []
@@ -757,9 +652,10 @@ export class MediaSourceClient {
     if (reolinkRoots.length > 0) {
       await this._loadReolinkPath(reolinkRoots);
     } else if (otherRoots.length > 0) {
-      await this._loadCalendarPath(otherRoots);
+      await this._loadCalendarPath(otherRoots, activeDay);
     }
 
+    if (this._isStale(gen)) return;
     if (frigateItems.length > 0) {
       // `_refreshList` already merged Frigate items into `state.list` if the
       // calendar/Reolink path ran. When no other path ran (all-Frigate
@@ -1033,219 +929,96 @@ export class MediaSourceClient {
     }
   }
 
-  private async _loadCalendarPath(roots: readonly string[]): Promise<void> {
-    const now = Date.now();
-    const key = keyFromRoots(roots);
-    const sameKey = this.state.key === key;
-    const fresh = sameKey && now - (this.state.loadedAt ?? 0) < ENSURE_LOADED_FRESHNESS_MS;
-    if (this.state.loading || fresh) return;
-
-    const fmt = this._getCompiledPathFormat();
-    if (!fmt) {
-      // Validation in normalize.ts requires `path_datetime_format` for media
-      // mode (unless Frigate REST handles it). Reaching here means a Frigate
-      // root with no REST URL — surface an empty list rather than spin.
-      // Must fire `_fireChange()` + write `loadedAt` so the card's pipeline
-      // sees the empty completion; otherwise the gallery shows a stuck
-      // "No media found." (the empty state is correct, but the card never
-      // re-renders past whatever it last had on screen — typically a
-      // pre-load "No media found." flash that becomes permanent).
-      this.state.calendar = { byDay: new Map(), days: [] };
-      this.state.dayCache = new Map();
-      this.setList([]);
-      this.state.loadedAt = Date.now();
-      this._fireChange();
-      return;
-    }
-
-    if (!sameKey) {
-      this.state.key = key;
-      this.setList([]);
-      this.state.roots = roots.slice();
-      this.state.urlCache = new Map();
-      this.resolveFailed = new Map();
-      this.state.dayCache = new Map();
-    }
-
-    this.state.loading = true;
-    const gen = this._loadGeneration;
-    const browseFn: BrowseFn = (id) => this._browse(id);
-
-    // Kick the Frigate snapshot index in parallel with calendar discovery.
-    // The snapshot pairing path is independent of the calendar walk, so a
-    // single network round-trip overlap (the `discoverTree` browse + the
-    // snapshot-root browse) shaves visible time off cold-start whenever a
-    // Frigate root is configured.
-    const snapshotsPromise: Promise<FrigateSnapshot[]> = roots.some(isFrigateRoot)
-      ? this._loadFrigateSnapshots(browseFn).catch((e: unknown) => {
-          console.warn("Frigate snapshots load failed:", e);
-          return [] as FrigateSnapshot[];
-        })
-      : Promise.resolve([]);
-
-    // Persistent calendar fast-path: serve a cached calendar instantly so the
-    // day-picker populates without waiting for the network. Only useful for
-    // lazy layouts (B/C) — layout A's items are eager and aren't keyed by
-    // day in the calendar, so we always re-discover for `directoryDepth = 0`.
-    const calCacheKey = this._calendarCacheKey(roots, fmt);
-    const cachedCal = calCacheKey ? loadCalendarFromStorage(calCacheKey) : null;
-    const cacheEligible = fmt.directoryDepth >= 1;
-    let calendarFresh = false;
-    if (cachedCal && cacheEligible) {
-      this.state.calendar = cachedCal.calendar;
-      // Warm the newest-day cache from localStorage too. Without this the
-      // first `_fireChange()` lands while `state.list` is still empty, so
-      // the card renders "No media found." for one frame before the day
-      // arrives and triggers another render. Doing both here collapses
-      // the two-frame flash into one.
-      const newestDay = cachedCal.calendar.days[0];
-      if (newestDay) {
-        const newestKey = this._dayCacheKey(newestDay);
-        const cachedDay = newestKey ? loadDayFromStorage(newestKey) : null;
-        if (cachedDay) {
-          this.state.dayCache.set(newestDay, this._sortDayItemsInPlace(cachedDay.items));
-          this._refreshList();
-        }
-      }
-      this._fireChange();
-      calendarFresh = Date.now() - cachedCal.ts < CALENDAR_CACHE_REFRESH_AFTER_MS;
-    }
-
-    try {
-      let discovery: Awaited<ReturnType<typeof discoverTree>>;
-      if (calendarFresh && cachedCal) {
-        // Use the cached calendar; skip Phase A. Always lazy here because
-        // we gated `calendarFresh` on `directoryDepth >= 1`.
-        discovery = { isLazy: true, calendar: cachedCal.calendar, eagerItems: [] };
-      } else {
-        discovery = await discoverTree(roots, fmt, browseFn, {
-          isStale: () => this._isStale(gen),
-        });
-        if (this._isStale(gen)) return;
-        // Drop empty short-circuit entries (`dayCache.set(dayKey, [])` from
-        // sensor-only days OR from days that were missing in a stale cached
-        // calendar) — the new calendar may now contain those days, and the
-        // empty cache would otherwise prevent ensureDayLoaded from re-fetching.
-        if (cachedCal) {
-          for (const [dayKey, items] of this.state.dayCache.entries()) {
-            if (items.length === 0 && discovery.calendar.byDay.has(dayKey)) {
-              this.state.dayCache.delete(dayKey);
-            }
-          }
-        }
-        this.state.calendar = discovery.calendar;
-        if (calCacheKey && cacheEligible) {
-          saveCalendarToStorage(calCacheKey, discovery.calendar);
-        }
-      }
-
-      if (!discovery.isLazy) {
-        // Layout A — eager. Bucket items by dayKey for O(1) picker filtering.
-        // Items that don't match the format land under a sentinel bucket so
-        // they still appear in the gallery — preserves legacy parity where
-        // undated items rendered (just at the end of the list).
-        const byDayItems = new Map<string, MsItem[]>();
-        for (const item of discovery.eagerItems) {
-          const dayKey = item.dtMs !== undefined ? dayKeyFromMs(item.dtMs) : null;
-          const bucket = dayKey ?? UNDATED_BUCKET;
-          if (!byDayItems.has(bucket)) byDayItems.set(bucket, []);
-          byDayItems.get(bucket)!.push(item);
-        }
-        for (const arr of byDayItems.values()) this._sortDayItemsInPlace(arr);
-        this.state.dayCache = byDayItems;
-        this._refreshList();
-      } else {
-        // Layouts B/C — lazy. Auto-load the most-recent day that actually has
-        // media so the gallery isn't empty on first render. A freshly-created
-        // current-day folder is discovered as the newest calendar day but holds
-        // no recordings yet (issue #191) — keeping it would let navigation / the
-        // date picker land on a "No media for this day" dead-end. _loadDayInternal
-        // prunes any probed day that browses to no media, so leading empty days
-        // drop out of the calendar as we look for the newest one that holds
-        // media; they reappear once a later discovery finds media in them.
-        // Capped so a pathological all-empty tree can't browse forever. Older
-        // days load lazily on navigation.
-        const cal = discovery.calendar;
-        const MAX_EMPTY_SKIP = 10;
-        for (let i = 0; i < cal.days.length && i < MAX_EMPTY_SKIP; i++) {
-          const day = cal.days[i];
-          if (!day) continue;
-          await this._loadDayInternal(day, cal, fmt, browseFn, gen);
-          if (this._isStale(gen)) return;
-          const loaded = this.state.dayCache.get(day);
-          if (loaded && loaded.length > 0) break;
-        }
-        if (this._isStale(gen)) return;
-        this._refreshList();
-      }
-
-      // Snapshot fetch was kicked off in parallel at the top of this call.
-      // Await it here — by now `discoverTree` has typically already returned,
-      // so the second await is essentially free.
-      const snapshots = await snapshotsPromise;
-      if (this._isStale(gen)) return;
-      this.frigateSnapshots = snapshots;
-      // The cached-calendar fast path may have fired a `_fireChange` while
-      // `frigateSnapshots` was still `[]`, prompting a render that wrote
-      // empty pairings into `snapshotCache`. Reset it now that the real
-      // snapshot list has arrived so the next pairing lookup re-resolves.
-      this.snapshotCache.clear();
-
-      this.state.loadedAt = Date.now();
-    } catch (e) {
-      if (this._isStale(gen)) return;
-      console.warn("MS ensure load failed:", e);
-      console.warn("MS roots used:", roots);
-      this.setList([]);
-    } finally {
-      if (!this._isStale(gen)) {
-        this.state.loading = false;
+  private _loadCalendarPath(roots: readonly string[], activeDay?: string): Promise<void> {
+    const format = this._getCompiledPathFormat();
+    if (!format) {
+      if (!this.state.loadedAt) {
+        this.setList([]);
+        this.state.loadedAt = Date.now();
         this._fireChange();
       }
+      return Promise.resolve();
     }
+    return this._getGeneric(roots, format, activeDay).poll(activeDay);
   }
 
-  /**
-   * Public Phase-B trigger. Browses the day-leaf folders for `dayKey` and
-   * caches the resulting items. Coalesces concurrent calls for the same
-   * day. No-op if the day is already cached.
-   */
+  private _getGeneric(
+    roots: readonly string[],
+    format: PathFormat,
+    activeDay?: string
+  ): GenericMediaRefresh {
+    if (this._generic) return this._generic;
+    this.state.key = keyFromRoots(roots);
+    this.state.roots = [...roots];
+    this._generic = new GenericMediaRefresh({
+      roots: [...new Set(roots)],
+      format,
+      browse: (id) => this._fetchBrowse(id),
+      calendarKey: format.directoryDepth ? this._calendarCacheKey(roots, format) : null,
+      dayKey: (day) => this._dayCacheKey(day),
+      timeZone: () => this._hass?.config?.time_zone,
+      publish: (calendar, days, settled) => {
+        const firstLoad = this.state.loadedAt === 0;
+        const hadItems = this.state.list.length > 0;
+        if (settled) this.state.loadedAt = Date.now();
+        const oldCalendar = this.state.calendar;
+        this.state.calendar = calendar;
+        const sorted = new Map(
+          [...days]
+            .filter(([, items]) => items.length)
+            .map(([day, items]) => [day, this._sortDayItemsInPlace([...items])])
+        );
+        const previous = this.state.dayCache;
+        const listChanged =
+          previous.size !== sorted.size ||
+          [...sorted].some(([day, items]) => !sameItems(previous.get(day) ?? [], items)) ||
+          !sameItems(this._publishedFrigateItems, this.state.frigateItems);
+        this.state.dayCache = sorted;
+        if (listChanged) {
+          this._publishedFrigateItems = this.state.frigateItems;
+          this._refreshList();
+        }
+        if (
+          listChanged ||
+          firstLoad ||
+          calendar.days.length !== oldCalendar.days.length ||
+          calendar.days.some((day, index) => day !== oldCalendar.days[index])
+        ) {
+          this._fireChange(settled && (!firstLoad || hadItems));
+        }
+      },
+    });
+    this._generic.hydrate(activeDay);
+    return this._generic;
+  }
+
   async ensureDayLoaded(dayKey: string): Promise<void> {
-    if (!dayKey) return;
-    if (this.state.dayCache.has(dayKey)) return;
+    if (!dayKey || !this._hass) return;
+    const roots = this._genericRoots();
+    const format = this._getCompiledPathFormat();
+    if (roots.length && format) {
+      if (format.directoryDepth === 0) return;
+      return this._getGeneric(roots, format, dayKey).day(dayKey);
+    }
+    if (this.state.dayCache.has(dayKey) || !this.state.key.startsWith("reolink:")) return;
     const inFlight = this._dayInFlight.get(dayKey);
     if (inFlight) return inFlight;
-    const config = this._config;
-    if (!config) return;
-    const browseFn: BrowseFn = (id) => this._browse(id);
     const gen = this._loadGeneration;
-    // Snapshot the calendar at call time so a concurrent config-change that
-    // swaps `state.calendar` mid-flight can't make us write an empty list
-    // for a day that exists only in the OLD calendar (review finding A6).
-    const calendar = this.state.calendar;
-    // Dispatch by leaf engine: Reolink dayKeys point at `media-source://reolink/DAY|...`
-    // and need the dedicated title parser. Other dayKeys use the generic
-    // path-format walker. Per-entry detection keeps mixed configs working.
-    const entries = calendar.byDay.get(dayKey);
-    const firstLeaf = entries && entries.length > 0 ? entries[0]?.leafId : undefined;
-    const isReolinkDay = !!firstLeaf && isReolinkRoot(firstLeaf);
-    let promise: Promise<void>;
-    if (isReolinkDay) {
-      promise = this._loadReolinkDayInternal(dayKey, calendar, browseFn, gen);
-    } else {
-      const fmt = this._getCompiledPathFormat();
-      if (!fmt) return;
-      promise = this._loadDayInternal(dayKey, calendar, fmt, browseFn, gen);
-    }
+    const promise = this._loadReolinkDayInternal(
+      dayKey,
+      this.state.calendar,
+      (id) => this._browse(id),
+      gen
+    );
     this._dayInFlight.set(dayKey, promise);
     try {
       await promise;
     } finally {
-      this._dayInFlight.delete(dayKey);
+      if (this._dayInFlight.get(dayKey) === promise) this._dayInFlight.delete(dayKey);
     }
   }
 
-  /** Phase-B loader for Reolink dayKeys. Mirrors `_loadDayInternal` but
+  /** Phase-B loader for Reolink dayKeys. Uses the dedicated parser and
    * uses the Reolink-specific browse+title-parse path; no localStorage
    * day-cache (Reolink browse is a single round-trip per day, so the
    * persistence is more complexity than payoff). */
@@ -1267,74 +1040,6 @@ export class MediaSourceClient {
     this.state.dayCache.set(dayKey, items);
     this._refreshList();
     this._fireChange();
-  }
-
-  private async _loadDayInternal(
-    dayKey: string,
-    calendar: Calendar,
-    fmt: ReturnType<typeof parsePathFormat>,
-    browseFn: BrowseFn,
-    gen: number
-  ): Promise<void> {
-    if (!fmt) return;
-    // Sensor-only days in combined mode reach this method (the picker shows
-    // them, the card calls ensureDayLoaded on every selection). Short-circuit
-    // when the calendar has no leaves for the day — no browse, no cache write,
-    // no localStorage clutter.
-    if (!calendar.byDay.has(dayKey)) {
-      this.state.dayCache.set(dayKey, []);
-      return;
-    }
-    // Persistent-cache fast path: serve cached items immediately, then
-    // refresh in the background if the entry is older than refresh-after.
-    const cacheKey = this._dayCacheKey(dayKey);
-    const cached = cacheKey ? loadDayFromStorage(cacheKey) : null;
-    if (cached) {
-      this.state.dayCache.set(dayKey, this._sortDayItemsInPlace(cached.items));
-      this._refreshList();
-      this._fireChange();
-      if (Date.now() - cached.ts < DAY_CACHE_REFRESH_AFTER_MS) return;
-    }
-    const items = await loadDay(calendar, dayKey, fmt, browseFn, {
-      isStale: () => this._isStale(gen),
-    });
-    if (this._isStale(gen)) return;
-    this._sortDayItemsInPlace(items);
-    this.state.dayCache.set(dayKey, items);
-    if (items.length === 0) {
-      // Issue #191: a discovered day folder that browses to no media is an
-      // empty day. Drop it from the calendar so the picker / day-stepper never
-      // surface a "No media for this day" dead-end. Prune-as-you-go — this runs
-      // for the active day and its prefetched neighbours, so empty days vanish
-      // a step ahead of navigation without browsing the whole tree up front.
-      // (In combined mode a day with sensor items survives: the pipeline
-      // re-derives it from item dayKeys via mergeKnownDays.)
-      this._dropDayFromCalendar(dayKey);
-    } else if (cacheKey) {
-      // Defer the (potentially hundreds of KB) JSON.stringify off the
-      // render-critical path. The user-visible state is already updated; the
-      // localStorage write only matters for the *next* page load. `ric` runs
-      // in browser idle time after paint; `setTimeout` is the fallback for
-      // hosts (older Safari) without rIC.
-      deferLsWrite(cacheKey, items);
-    }
-    this._refreshList();
-    this._fireChange();
-  }
-
-  /** Remove a now-known-empty day from the calendar so navigation and the date
-   *  picker never offer it (issue #191). No-op when the day isn't present. */
-  private _dropDayFromCalendar(dayKey: string): void {
-    const cal = this.state.calendar;
-    if (!cal.days.includes(dayKey) && !cal.byDay.has(dayKey)) return;
-    const byDay = new Map<string, readonly CalendarEntry[]>();
-    for (const [d, v] of cal.byDay) if (d !== dayKey) byDay.set(d, v);
-    this.state.calendar = { byDay, days: cal.days.filter((d) => d !== dayKey) };
-    this.state.dayCache.delete(dayKey);
-    const fmt = this._getCompiledPathFormat();
-    const calCacheKey =
-      fmt && fmt.directoryDepth >= 1 ? this._calendarCacheKey(this.state.roots, fmt) : null;
-    if (calCacheKey) saveCalendarToStorage(calCacheKey, this.state.calendar);
   }
 
   /** Canonical signature of a path-format. Both `_dayCacheKey` and
@@ -1440,73 +1145,6 @@ export class MediaSourceClient {
     return gen !== this._loadGeneration;
   }
 
-  /**
-   * Build the Frigate snapshot library index — the input to
-   * `findMatchingSnapshotMediaId`. Frigate's snapshots root is shaped as
-   * `<root>/<camera_name>/<event-id>.jpg`, so we browse the root then
-   * descend ONE level into each per-camera subdir to enumerate the actual
-   * snapshot files. (Browsing only the root would index camera-name
-   * folders rather than image IDs; every pairing lookup would miss.)
-   *
-   * Returns a fully-populated `FrigateSnapshot[]`. Errors are caught at
-   * the call site so the snapshot index can fail without breaking the
-   * primary calendar walk.
-   */
-  private async _loadFrigateSnapshots(browseFn: BrowseFn): Promise<FrigateSnapshot[]> {
-    const dtOpts = this._getDtOpts();
-    const snapshotRoot = await browseFn(FRIGATE_SNAPSHOTS_ROOT);
-    const topChildren = Array.isArray(snapshotRoot?.children) ? snapshotRoot.children : [];
-    const snapshotItems: MediaSourceItem[] = [];
-    // Bounded fan-out so an over-large camera count doesn't stall the
-    // gallery's first paint behind dozens of browse calls.
-    const MAX_SNAPSHOT_DESCENT = 32;
-    const descendTargets: string[] = [];
-    for (const top of topChildren) {
-      if (!top?.media_content_id) continue;
-      if (top.can_expand) {
-        if (descendTargets.length < MAX_SNAPSHOT_DESCENT) {
-          descendTargets.push(String(top.media_content_id));
-        }
-      } else {
-        snapshotItems.push(top);
-      }
-    }
-    const subResults = await Promise.all(
-      descendTargets.map(async (id) => {
-        try {
-          const sub = await browseFn(id);
-          return Array.isArray(sub?.children) ? sub.children : [];
-        } catch {
-          return [];
-        }
-      })
-    );
-    for (const arr of subResults) snapshotItems.push(...arr);
-    return snapshotItems
-      .map((x): FrigateSnapshot | null => {
-        if (!x?.media_content_id) return null;
-        const id = String(x.media_content_id);
-        if (!id) return null;
-        const title = String(x.title ?? "");
-        const dtMsAttached = frigateEventIdMs(id);
-        const dtMs = dtMsAttached !== null ? dtMsAttached : dtMsFromSrc(title || id, dtOpts);
-        const dayKey = Number.isFinite(dtMs)
-          ? dayKeyFromMs(dtMs as number)
-          : extractDayKey(title || id, dtOpts);
-        const out: FrigateSnapshot = {
-          id,
-          title,
-          mime: String(x.media_content_type ?? ""),
-          cls: String(x.media_class ?? ""),
-          thumb: String(x.thumbnail ?? ""),
-          ...(dtMs !== null ? { dtMs } : {}),
-          dayKey,
-        };
-        return out;
-      })
-      .filter((x): x is FrigateSnapshot => x !== null);
-  }
-
   private async _browse(rootId: string): Promise<MediaSourceItem | null> {
     const cached = this.browseTtlCache.get(rootId);
     if (cached && Date.now() - cached.ts < BROWSE_CACHE_TTL_MS) {
@@ -1516,13 +1154,8 @@ export class MediaSourceClient {
       this.browseTtlCache.set(rootId, cached);
       return cached.data;
     }
-    const data = (await this._wsWithTimeout(
-      {
-        type: "media_source/browse_media",
-        media_content_id: rootId,
-      },
-      DEFAULT_BROWSE_TIMEOUT_MS
-    )) as MediaSourceItem;
+    const data = await this._fetchBrowse(rootId);
+    if (!data) return null;
     // Cap session memory: each entry holds a full `MediaSourceItem`
     // tree (folder children). For long-lived dashboards walking many
     // roots, the unbounded map drifts up over hours. 256 entries is
@@ -1537,6 +1170,13 @@ export class MediaSourceClient {
     return data;
   }
 
+  private async _fetchBrowse(id: string): ReturnType<BrowseFn> {
+    return (await this._wsWithTimeout(
+      { type: "media_source/browse_media", media_content_id: id },
+      DEFAULT_BROWSE_TIMEOUT_MS
+    )) as MediaSourceItem | null;
+  }
+
   private async _wsWithTimeout(payload: object, timeoutMs: number): Promise<unknown> {
     if (!this._hass) throw new Error("MediaSourceClient: hass not set");
     const p = this._hass.callWS(payload as Parameters<HomeAssistant["callWS"]>[0]);
@@ -1549,8 +1189,8 @@ export class MediaSourceClient {
     return Promise.race([p, t]);
   }
 
-  private _fireChange(): void {
-    this._onChange?.();
+  private _fireChange(genericRefresh?: boolean): void {
+    this._onChange?.(genericRefresh);
   }
 }
 

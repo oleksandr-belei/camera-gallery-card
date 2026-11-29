@@ -44,6 +44,8 @@ export interface CalendarEntry {
   readonly leafName: string;
   /** The dayKey this leaf corresponds to (`YYYY-MM-DD`). */
   readonly dayKey: string;
+  /** Configured root that owns the leaf (absent in older stored calendars). */
+  readonly rootId?: string;
 }
 
 /** Map of day → leaf-directories that contribute files for that day. */
@@ -107,7 +109,7 @@ function isRenderable(node: MediaSourceItem): boolean {
  * Run an async map over `items` with a concurrency cap. Preserves order in
  * the result. Errors are caught and the entry returns `null`.
  */
-async function mapWithConcurrency<T, U>(
+export async function mapWithConcurrency<T, U>(
   items: readonly T[],
   worker: (item: T) => Promise<U | null>,
   concurrency: number
@@ -198,21 +200,26 @@ async function discoverFlat(
  * enumerates day folders as children — those are recorded as
  * `CalendarEntry`s and never browsed during discovery.
  */
-async function discoverNested(
+type DirectoryChild = Pick<MediaSourceItem, "title" | "media_content_id">;
+
+/** The generic refresh can index cached directory metadata and visit only
+ * branches that match the dates it is revalidating. */
+export async function discoverNested(
   roots: readonly string[],
   pathFormat: PathFormat,
-  browse: BrowseFn,
-  isStale: IsStaleFn
+  browse: (id: string) => Promise<{ children?: readonly DirectoryChild[] } | null>,
+  isStale: IsStaleFn,
+  shouldDescend: (fields: PartialDateFields, path: readonly string[]) => boolean = () => true
 ): Promise<TreeDiscovery> {
   // Each frontier item is "browse this id and at depth d, the descent has
   // accumulated these date fields so far".
   interface Frontier {
-    id: string;
+    path: readonly string[];
     depth: number;
     accumulated: PartialDateFields;
   }
   // Start at depth 0 — children of each root match format[0].
-  let frontier: Frontier[] = roots.map((id) => ({ id, depth: 0, accumulated: {} }));
+  let frontier: Frontier[] = roots.map((id) => ({ path: [id], depth: 0, accumulated: {} }));
   const lastDirDepth = pathFormat.directoryDepth - 1;
   const byDay = new Map<string, CalendarEntry[]>();
 
@@ -220,16 +227,10 @@ async function discoverNested(
     if (isStale()) return { isLazy: true, calendar: makeCalendar(byDay), eagerItems: [] };
     const results = await mapWithConcurrency(
       frontier,
-      async (
-        f: Frontier
-      ): Promise<{
-        depth: number;
-        node: MediaSourceItem;
-        accumulated: PartialDateFields;
-      } | null> => {
-        const node = await browse(f.id);
+      async (f: Frontier) => {
+        const node = await browse(f.path[f.path.length - 1]!);
         if (!node) return null;
-        return { depth: f.depth, node, accumulated: f.accumulated };
+        return { ...f, node };
       },
       PATH_WALK_CONCURRENCY
     );
@@ -251,13 +252,17 @@ async function discoverNested(
             leafId: String(ch.media_content_id),
             leafName: childName,
             dayKey,
+            rootId: r.path[0]!,
           };
           if (!byDay.has(dayKey)) byDay.set(dayKey, []);
           byDay.get(dayKey)!.push(entry);
         } else {
           // Intermediate directory — descend further.
+          const path = [...r.path, String(ch.media_content_id)];
+          if (r.path.includes(String(ch.media_content_id))) continue;
+          if (!shouldDescend(accumulated, path)) continue;
           next.push({
-            id: String(ch.media_content_id),
+            path,
             depth: r.depth + 1,
             accumulated,
           });
@@ -312,25 +317,7 @@ export async function loadDay(
   if (entries.length === 0) return [];
   const results = await mapWithConcurrency(
     entries,
-    async (entry: CalendarEntry): Promise<MsItem[] | null> => {
-      const node = await browse(entry.leafId);
-      if (isStale() || !node) return null;
-      const out: MsItem[] = [];
-      const children = Array.isArray(node.children) ? node.children : [];
-      for (const ch of children) {
-        if (!ch || !isRenderable(ch)) continue;
-        const item = toMsItem(ch);
-        if (!item) continue;
-        // ID-based match for filesystem layouts; title fallback for sources
-        // where the timestamp is only in the human-readable title.
-        const fields = matchPathTail(item.id, pathFormat) ?? matchPathTail(item.title, pathFormat);
-        if (fields) {
-          item.dtMs = buildMs(fields);
-        }
-        out.push(item);
-      }
-      return out;
-    },
+    (entry) => loadLeaf(entry.leafId, pathFormat, browse, isStale),
     PATH_WALK_CONCURRENCY
   );
   const flat: MsItem[] = [];
@@ -338,8 +325,29 @@ export async function loadDay(
   return flat;
 }
 
+/** null means this leaf could not be verified. [] means it was empty. */
+export async function loadLeaf(
+  id: string,
+  pathFormat: PathFormat,
+  browse: BrowseFn,
+  isStale: IsStaleFn
+): Promise<MsItem[] | null> {
+  const node = await browse(id);
+  if (isStale() || !node) return null;
+  const items: MsItem[] = [];
+  for (const child of node.children ?? []) {
+    if (!child || !isRenderable(child)) continue;
+    const item = toMsItem(child);
+    if (!item) continue;
+    const fields = matchPathTail(item.id, pathFormat) ?? matchPathTail(item.title, pathFormat);
+    if (fields) item.dtMs = buildMs(fields);
+    items.push(item);
+  }
+  return items;
+}
+
 /** Build a sorted-by-day `Calendar` view from a mutable map. */
-function makeCalendar(byDay: ReadonlyMap<string, readonly CalendarEntry[]>): Calendar {
+export function makeCalendar(byDay: ReadonlyMap<string, readonly CalendarEntry[]>): Calendar {
   const days = Array.from(byDay.keys()).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
   return { byDay, days };
 }
