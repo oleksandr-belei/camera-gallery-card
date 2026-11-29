@@ -27,6 +27,7 @@ import {
   FRIGATE_SNAPSHOT_MATCH_WINDOW_MS,
   MS_RESOLVE_FAILURE_TTL_MS,
 } from "../const";
+import { favoriteLocation, pairFavoriteItems } from "./media-path-favorites";
 import type { CameraGalleryCardConfig } from "../config/normalize";
 import type { CardItem } from "../types/media-item";
 import type { HomeAssistant } from "../types/hass";
@@ -108,6 +109,7 @@ interface MediaSourceState {
 }
 
 export interface MediaSourceClientOptions {
+  canPublishBackground?: () => boolean;
   onFileRemoved?: (id: string, url: string) => void;
   /** Fired after a load that mutates `list` or `urlCache` so the card can `requestUpdate()`. */
   onChange?: ((genericRefresh?: boolean) => void) | undefined;
@@ -170,6 +172,7 @@ export class MediaSourceClient {
   readonly snapshotCache: Map<string, string> = new Map();
 
   private _hass: HomeAssistant | null = null;
+  private readonly _canPublishBackground: MediaSourceClientOptions["canPublishBackground"];
   private readonly _onFileRemoved: MediaSourceClientOptions["onFileRemoved"];
   private _config: CameraGalleryCardConfig | null = null;
   private readonly _onChange?: ((genericRefresh?: boolean) => void) | undefined;
@@ -204,6 +207,7 @@ export class MediaSourceClient {
   private readonly _dayInFlight: Map<string, Promise<void>> = new Map();
 
   constructor(opts: MediaSourceClientOptions = {}) {
+    this._canPublishBackground = opts.canPublishBackground;
     this._onFileRemoved = opts.onFileRemoved;
     this._onChange = opts.onChange;
     this._resolveItemMs = opts.resolveItemMs;
@@ -221,11 +225,20 @@ export class MediaSourceClient {
    * state. Audit ID: B10.
    */
   load(config: CameraGalleryCardConfig | null): void {
+    const oldFavorite = this._config?.favorites;
+    const newFavorite = config?.favorites;
+    const locationChanged =
+      oldFavorite?.mode !== newFavorite?.mode ||
+      (oldFavorite?.mode === "media_path" &&
+        newFavorite?.mode === "media_path" &&
+        (oldFavorite.normal_prefix !== newFavorite.normal_prefix ||
+          oldFavorite.saved_prefix !== newFavorite.saved_prefix));
     this._config = config;
     const nextRootsKey = keyFromRoots(config?.media_sources ?? []);
     const nextFrigateUrl = String(config?.frigate_url ?? "");
     const nextPathFormat = String(config?.path_datetime_format ?? "");
     if (
+      locationChanged ||
       nextRootsKey !== this._prevRootsKey ||
       nextFrigateUrl !== this._prevFrigateUrl ||
       nextPathFormat !== this._prevPathFormat
@@ -311,11 +324,26 @@ export class MediaSourceClient {
    * `list` so a snapshot taken from `state` stays in sync with
    * `state.list` after pairing.
    */
+  readonly conflictingFiles = new Set<string>();
   // The promise also identifies the generation allowed to populate the URL cache.
   private readonly _resolving = new Map<string, Promise<string>>();
 
   setList(items: readonly MsItem[]): void {
-    const { items: paired, pairedThumbs } = pairMediaSourceThumbnails(items);
+    this.conflictingFiles.clear();
+    const favorites = this._config?.favorites;
+    if (favorites?.mode === "media_path") {
+      const ids = new Set(items.map((item) => item.id));
+      items = items.filter((item) => {
+        const location = favoriteLocation(item.id, favorites);
+        if (!location || !ids.has(location.other)) return true;
+        this.conflictingFiles.add(item.id);
+        return !location.saved;
+      });
+    }
+    const { items: paired, pairedThumbs } =
+      favorites?.mode === "media_path"
+        ? pairFavoriteItems(items, favorites, this.conflictingFiles)
+        : pairMediaSourceThumbnails(items);
     // A complete replacement list can retire entries for any source mode.
     const remaining = new Map(items.map((item) => [item.id, item]));
     const previous = new Set([...this.state.listIndex.keys(), ...this.state.pairedThumbs.values()]);
@@ -639,7 +667,8 @@ export class MediaSourceClient {
         if (seen(src) === undefined) return false;
         rows = listing(day ?? UNDATED_BUCKET);
         return rows !== undefined;
-      }
+      },
+      false
     );
     return ok ? rows : undefined;
   }
@@ -1039,6 +1068,7 @@ export class MediaSourceClient {
     this.state.key = keyFromRoots(roots);
     this.state.roots = [...roots];
     this._generic = new GenericMediaRefresh({
+      canPublishBackground: this._canPublishBackground,
       roots: [...new Set(roots)],
       format,
       browse: (id) => this._fetchBrowse(id),
