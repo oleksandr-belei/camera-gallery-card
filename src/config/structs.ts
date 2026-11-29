@@ -329,9 +329,10 @@ const mediaPrefix = refine(
   (value) => /^media-source:\/\/[^/\s]+\/[^?#]+$/.test(value) && value === value.trim()
 );
 const favorites = union([
-  object({ mode: enums(["local"]) }),
+  object({ mode: defaulted(enums(["local"]), "local"), scope: optional(enums(["day", "all"])) }),
   object({
     mode: enums(["media_path"]),
+    scope: optional(enums(["day", "all"])),
     normal_prefix: mediaPrefix,
     saved_prefix: mediaPrefix,
     save_action: object(mediaActionFields),

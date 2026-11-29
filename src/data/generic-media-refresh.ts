@@ -170,6 +170,35 @@ export class GenericMediaRefresh {
   private _running: Promise<void> | null = null;
   private _epoch = 0;
   private _disposed = false;
+  private readonly _folderReads: {
+    ids: readonly string[];
+    finish: (nodes: Map<string, MediaSourceItem | null>) => void;
+  }[] = [];
+
+  /** Collection reads yield to day loads and mutations between bounded batches. */
+  readFolders(ids: readonly string[]): Promise<Map<string, MediaSourceItem | null>> {
+    if (this._disposed) return Promise.resolve(new Map());
+    return new Promise((finish) => {
+      this._folderReads.push({ ids, finish });
+      void this._schedule([], [], false);
+    });
+  }
+
+  private async _readFolders(): Promise<void> {
+    const reads = this._folderReads.splice(0);
+    const ids = [...new Set(reads.flatMap((request) => request.ids))];
+    const nodes = await mapWithConcurrency(
+      ids,
+      async (id) => {
+        const node = await this._options.browse(id);
+        return complete(node) ? node : null;
+      },
+      PATH_WALK_CONCURRENCY
+    );
+    const result = new Map(ids.map((id, index) => [id, nodes[index] ?? null]));
+    for (const { finish } of reads) finish(this._disposed ? new Map() : result);
+  }
+
   private readonly _checks = new Set<Verification>();
 
   async verify(
@@ -235,6 +264,7 @@ export class GenericMediaRefresh {
 
   dispose(): void {
     this._disposed = true;
+    for (const read of this._folderReads.splice(0)) read.finish(new Map());
     this._pending.clear();
     this._pendingWrites.clear();
   }
@@ -309,7 +339,14 @@ export class GenericMediaRefresh {
     }
     this._running ??= Promise.resolve().then(async () => {
       try {
-        while ((this._pending.size || this._checks.size) && !this._disposed) {
+        while (
+          (this._pending.size || this._checks.size || this._folderReads.length) &&
+          !this._disposed
+        ) {
+          if (!this._pending.size && !this._checks.size) {
+            await this._readFolders();
+            continue;
+          }
           const work = this._pending;
           this._active = work;
           this._pending = new Map();

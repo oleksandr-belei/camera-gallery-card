@@ -42,6 +42,7 @@ import {
   isFrigateRoot,
   mapFrigateEventToItem,
 } from "../util/frigate";
+import { FavoriteCollection } from "./favorite-collection";
 import { fnv1aHash } from "../util/hash";
 import { type BrowseFn, type Calendar } from "./media-tree";
 import {
@@ -54,7 +55,7 @@ import {
 } from "./generic-media-refresh";
 import { clusterFrigateEventsGrouped } from "./event-cluster";
 import { dedupeByRelPath, pairMediaSourceThumbnails } from "./pairing";
-import { parsePathFormat, type PathFormat } from "./path-format";
+import { dayKeyFromFields, matchPathTail, parsePathFormat, type PathFormat } from "./path-format";
 import { discoverReolink, isReolinkRoot, loadReolinkDay } from "./reolink-engine";
 
 export type Enrich = (src: string) => CardItem;
@@ -268,6 +269,7 @@ export class MediaSourceClient {
   clearForNewRoots(): void {
     this._resolving.clear();
     this._loadGeneration++;
+    this.closeCollection();
     this._generic?.dispose();
     this._generic = null;
     this._publishedFrigateItems = [];
@@ -329,6 +331,7 @@ export class MediaSourceClient {
   private readonly _resolving = new Map<string, Promise<string>>();
 
   setList(items: readonly MsItem[]): void {
+    this._collectionPairs = null;
     this.conflictingFiles.clear();
     const favorites = this._config?.favorites;
     if (favorites?.mode === "media_path") {
@@ -377,7 +380,7 @@ export class MediaSourceClient {
   }
 
   getMetaById(id: string): { cls: string; mime: string; title: string; thumb: string } {
-    let it = this.state.listIndex.get(id);
+    let it = this.collection?.items.get(id) ?? this.state.listIndex.get(id);
     if (!it) {
       // Fall back to cluster members — these never enter listIndex (clustering
       // collapses them out of the gallery), but the card needs their meta to
@@ -403,12 +406,12 @@ export class MediaSourceClient {
    * REST event-id, Frigate URI parse). Returns `null` when absent — the
    * caller falls back to filename parsing. */
   getDtMsForId(id: string): number | null {
-    const dt = this.state.listIndex.get(id)?.dtMs;
+    const dt = (this.collection?.items.get(id) ?? this.state.listIndex.get(id))?.dtMs;
     return typeof dt === "number" && Number.isFinite(dt) ? dt : null;
   }
 
   getTitleById(id: string): string {
-    return this.state.listIndex.get(id)?.title ?? "";
+    return (this.collection?.items.get(id) ?? this.state.listIndex.get(id))?.title ?? "";
   }
 
   /** Read-only slice of the URL cache for render-side reads. */
@@ -427,7 +430,17 @@ export class MediaSourceClient {
 
   /** Read-only slice of the paired thumbnails map. */
   getPairedThumbs(): ReadonlyMap<string, string> {
-    return this.state.pairedThumbs;
+    if (!this.collection) return this.state.pairedThumbs;
+    if (!this._collectionPairs) {
+      const pairs = new Map(this.collection.pairs);
+      for (const [video, poster] of this.state.pairedThumbs) {
+        if (this._config?.favorites?.mode === "media_path" || !this.collection.items.has(video)) {
+          pairs.set(video, poster);
+        }
+      }
+      this._collectionPairs = pairs;
+    }
+    return this._collectionPairs;
   }
 
   /**
@@ -629,6 +642,104 @@ export class MediaSourceClient {
     );
   }
 
+  collection: FavoriteCollection | null = null;
+  private _collectionPairs: ReadonlyMap<string, string> | null = null;
+
+  closeCollection(): void {
+    if (this.collection) {
+      const daySnapshots = new Set(this.state.pairedThumbs.values());
+      for (const id of [...this.collection.items.keys(), ...this.collection.pairs.values()]) {
+        if (this.state.listIndex.has(id) || daySnapshots.has(id)) continue;
+        this.state.urlCache.delete(id);
+        this.resolveFailed.delete(id);
+        this.resolveQueued.delete(id);
+        this.snapshotCache.delete(id);
+        this._resolving.delete(id);
+      }
+      this.collection.dispose();
+    }
+    this.collection = null;
+    this._collectionPairs = null;
+  }
+
+  openCollection(localIds: readonly string[]): Promise<void> {
+    this.closeCollection();
+    const config = this._config?.favorites;
+    const roots = this._genericRoots();
+    const format = this._getCompiledPathFormat();
+    if (!roots.length || !format || !this._hass) return Promise.resolve();
+    const source = this._getGeneric(roots, format);
+    const path = config?.mode === "media_path" ? config : undefined;
+    const saved = path?.saved_prefix.replace(/\/+$/, "");
+    const localDays = new Map<string, Set<string>>();
+    if (!path) {
+      for (const id of localIds) {
+        if (!roots.some((root) => id.startsWith(root.replace(/\/+$/, "") + "/"))) continue;
+        const parent = id.slice(0, id.lastIndexOf("/"));
+        const days = localDays.get(parent) ?? new Set<string>();
+        const date = dayKeyFromFields(matchPathTail(id, format) ?? {});
+        if (date) days.add(date);
+        localDays.set(parent, days);
+      }
+    }
+    const parents = saved
+      ? roots
+          .map((r) => r.replace(/\/+$/, ""))
+          .flatMap((r) =>
+            r === saved || r.startsWith(saved + "/")
+              ? [r]
+              : saved.startsWith(r + "/")
+                ? [saved]
+                : []
+          )
+      : [...localDays.keys()];
+    this.collection = new FavoriteCollection(
+      [...new Set(parents)],
+      format,
+      (ids) => source.readFolders(ids),
+      () => {
+        this._collectionPairs = null;
+        this._fireChange(true);
+      },
+      (id) => this.retireFile(id),
+      path,
+      path
+        ? undefined
+        : {
+            ids: new Set(localIds),
+            relatedFolders: async (selected) => {
+              // The star filter can open before the initial calendar browse settles.
+              const firstDate = localDays
+                .get(selected[0] ?? "")
+                ?.values()
+                .next().value;
+              if (
+                firstDate &&
+                format.directoryDepth &&
+                !this.state.calendar.byDay.size &&
+                !this.state.loadedAt
+              )
+                await source.day(firstDate);
+              return new Map(
+                selected.map((parent) => {
+                  const peers = new Set([parent]);
+                  if (format.directoryDepth === 0) {
+                    for (const root of roots) peers.add(root.replace(/\/+$/, ""));
+                  } else {
+                    for (const date of localDays.get(parent) ?? []) {
+                      for (const { leafId } of this.state.calendar.byDay.get(date) ?? [])
+                        peers.add(leafId);
+                    }
+                  }
+                  return [parent, [...peers]];
+                })
+              );
+            },
+          }
+    );
+    return this.collection.scan(true);
+  }
+
   private _genericRoots(): readonly string[] {
     const config = this._config;
     if (
@@ -644,6 +755,12 @@ export class MediaSourceClient {
 
   usesGenericRefresh(): boolean {
     return this._genericRoots().length > 0;
+  }
+
+  reconcileFavoriteDay(day: string): void {
+    // The move verification has already published the refreshed day. Empty
+    // dates are intentionally omitted from the gallery's dayCache.
+    this.collection?.reconcileDay(day, this.state.dayCache.get(day) ?? []);
   }
 
   /** Absence of a complete day snapshot is distinct from a known empty day. */
@@ -694,6 +811,7 @@ export class MediaSourceClient {
     }
     const after = await this._observeActionDay(src, day);
     if (!after) return "unverified";
+    if (day && (this._canPublishBackground?.() ?? true)) this.collection?.reconcileDay(day, after);
     if (!before) return "unverified";
     // Folder/leaf iteration order may differ between a warm snapshot and a
     // live browse. Compare file identity and metadata, not response order.

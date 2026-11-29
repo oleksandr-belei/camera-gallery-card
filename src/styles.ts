@@ -2602,6 +2602,24 @@ export const cardStyles = css`
     white-space: nowrap;
   }
 
+  .tbar.with-date {
+    height: auto;
+    min-height: 26px;
+    box-sizing: border-box;
+    padding-block: 0.25em;
+    line-height: 1.2;
+  }
+
+  .tbar.with-date .tbar-left {
+    display: grid;
+    text-align: start;
+
+    > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+
   .tbar-icon {
     --ha-icon-size: 16px;
     --mdc-icon-size: var(--ha-icon-size);
