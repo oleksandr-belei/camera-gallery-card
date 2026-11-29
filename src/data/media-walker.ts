@@ -45,6 +45,8 @@ import { fnv1aHash } from "../util/hash";
 import { type BrowseFn, type Calendar } from "./media-tree";
 import {
   GenericMediaRefresh,
+  type VerifyListing,
+  sameItem,
   sameItems,
   UNDATED_BUCKET,
   type MediaRefreshScope,
@@ -106,6 +108,7 @@ interface MediaSourceState {
 }
 
 export interface MediaSourceClientOptions {
+  onFileRemoved?: (id: string, url: string) => void;
   /** Fired after a load that mutates `list` or `urlCache` so the card can `requestUpdate()`. */
   onChange?: ((genericRefresh?: boolean) => void) | undefined;
   /** Resolve a video's authoritative ms (sensor/Frigate event-id). Only used by snapshot pairing. */
@@ -167,6 +170,7 @@ export class MediaSourceClient {
   readonly snapshotCache: Map<string, string> = new Map();
 
   private _hass: HomeAssistant | null = null;
+  private readonly _onFileRemoved: MediaSourceClientOptions["onFileRemoved"];
   private _config: CameraGalleryCardConfig | null = null;
   private readonly _onChange?: ((genericRefresh?: boolean) => void) | undefined;
   private _generic: GenericMediaRefresh | null = null;
@@ -200,6 +204,7 @@ export class MediaSourceClient {
   private readonly _dayInFlight: Map<string, Promise<void>> = new Map();
 
   constructor(opts: MediaSourceClientOptions = {}) {
+    this._onFileRemoved = opts.onFileRemoved;
     this._onChange = opts.onChange;
     this._resolveItemMs = opts.resolveItemMs;
   }
@@ -248,6 +253,7 @@ export class MediaSourceClient {
   /** Reset every cache slot on a roots change. Bumps the load generation
    * so an in-flight `ensureLoaded` from a prior generation drops results. */
   clearForNewRoots(): void {
+    this._resolving.clear();
     this._loadGeneration++;
     this._generic?.dispose();
     this._generic = null;
@@ -305,13 +311,31 @@ export class MediaSourceClient {
    * `list` so a snapshot taken from `state` stays in sync with
    * `state.list` after pairing.
    */
+  // The promise also identifies the generation allowed to populate the URL cache.
+  private readonly _resolving = new Map<string, Promise<string>>();
+
   setList(items: readonly MsItem[]): void {
-    const { items: paired, pairedThumbs } = pairMediaSourceThumbnails(
-      Array.isArray(items) ? [...items] : []
-    );
+    const { items: paired, pairedThumbs } = pairMediaSourceThumbnails(items);
+    // A complete replacement list can retire entries for any source mode.
+    const remaining = new Map(items.map((item) => [item.id, item]));
+    const previous = new Set([...this.state.listIndex.keys(), ...this.state.pairedThumbs.values()]);
+    for (const id of previous) {
+      const next = remaining.get(id);
+      const old = this.state.listIndex.get(id);
+      if (!next || (old && !sameItem(old, next))) this.retireFile(id);
+    }
     this.state.list = paired as MsItem[];
     this.state.listIndex = new Map(paired.map((x) => [x.id, x] as const));
     this.state.pairedThumbs = pairedThumbs;
+  }
+
+  retireFile(id: string): void {
+    this._onFileRemoved?.(id, this.state.urlCache.get(id) || id);
+    this.state.urlCache.delete(id);
+    this.resolveFailed.delete(id);
+    this.resolveQueued.delete(id);
+    this.snapshotCache.delete(id);
+    this._resolving.delete(id);
   }
 
   /** All ids in current `list`. */
@@ -414,38 +438,38 @@ export class MediaSourceClient {
    * current timestamp in `resolveFailed`; entries expire after
    * `MS_RESOLVE_FAILURE_TTL_MS`). Cached on success.
    */
-  async resolve(mediaId: string): Promise<string> {
+  resolve(mediaId: string): Promise<string> {
     const cached = this.state.urlCache.get(mediaId);
-    if (cached) return cached;
+    if (cached) return Promise.resolve(cached);
+    const pending = this._resolving.get(mediaId);
+    if (pending) return pending;
 
     if (!this._hass) {
       this.resolveFailed.set(mediaId, Date.now());
-      return "";
+      return Promise.resolve("");
     }
 
-    let r: { url?: string } | undefined;
-    try {
-      r = (await this._wsWithTimeout(
-        {
-          type: "media_source/resolve_media",
-          media_content_id: mediaId,
-          expires: 60 * 60,
-        },
-        RESOLVE_TIMEOUT_MS
-      )) as { url?: string } | undefined;
-    } catch {
-      this.resolveFailed.set(mediaId, Date.now());
-      return "";
-    }
-
-    const url = r?.url ? String(r.url) : "";
-    if (url) {
-      this.state.urlCache.set(mediaId, url);
-      this._fireChange();
-    } else {
-      this.resolveFailed.set(mediaId, Date.now());
-    }
-    return url;
+    const request: Promise<string> = this._wsWithTimeout(
+      { type: "media_source/resolve_media", media_content_id: mediaId, expires: 60 * 60 },
+      RESOLVE_TIMEOUT_MS
+    ).then(
+      (response) => finish((response as { url?: string } | null)?.url || ""),
+      () => finish("")
+    );
+    const finish = (url: string) => {
+      if (this._resolving.get(mediaId) !== request) return "";
+      this._resolving.delete(mediaId);
+      if (url) {
+        this.resolveFailed.delete(mediaId);
+        this.state.urlCache.set(mediaId, url);
+        this._fireChange();
+      } else {
+        this.resolveFailed.set(mediaId, Date.now());
+      }
+      return url;
+    };
+    this._resolving.set(mediaId, request);
+    return request;
   }
 
   /**
@@ -592,6 +616,70 @@ export class MediaSourceClient {
 
   usesGenericRefresh(): boolean {
     return this._genericRoots().length > 0;
+  }
+
+  /** Absence of a complete day snapshot is distinct from a known empty day. */
+  mutationSnapshot(day: string | null): readonly MsItem[] | undefined {
+    return this._generic?.knownDay(day ?? UNDATED_BUCKET);
+  }
+
+  private async _observeActionDay(src: string, day: string | null) {
+    const roots = this._genericRoots();
+    const format = this._getCompiledPathFormat();
+    if (
+      !format ||
+      !this._hass ||
+      !roots.some((root) => src.startsWith(root.replace(/\/+$/, "") + "/"))
+    )
+      return undefined;
+    let rows: readonly MsItem[] | undefined;
+    const ok = await this._getGeneric(roots, format).verify(
+      { dayKeys: day ? [day] : [] },
+      (seen, listing) => {
+        if (seen(src) === undefined) return false;
+        rows = listing(day ?? UNDATED_BUCKET);
+        return rows !== undefined;
+      }
+    );
+    return ok ? rows : undefined;
+  }
+
+  async beforeMediaAction(src: string, day: string | null) {
+    return this.mutationSnapshot(day) ?? (await this._observeActionDay(src, day));
+  }
+
+  async refreshAfterAction(src: string, day: string | null, before: readonly MsItem[] | undefined) {
+    if (!this._genericRoots().some((root) => src.startsWith(root.replace(/\/+$/, "") + "/"))) {
+      this.invalidate();
+      this.browseTtlCache.clear();
+      await this.ensureLoaded(day ?? undefined);
+      if (day && this.state.key.startsWith("reolink:")) {
+        await this._loadReolinkDayInternal(
+          day,
+          this.state.calendar,
+          (id) => this._browse(id),
+          this._loadGeneration
+        );
+      }
+      return "unverified";
+    }
+    const after = await this._observeActionDay(src, day);
+    if (!after) return "unverified";
+    if (!before) return "unverified";
+    // Folder/leaf iteration order may differ between a warm snapshot and a
+    // live browse. Compare file identity and metadata, not response order.
+    const previous = new Map(before.map((item) => [item.id, item]));
+    return before.length === after.length &&
+      after.every((item) => sameItem(item, previous.get(item.id)))
+      ? "unchanged"
+      : "changed";
+  }
+
+  async verifyGeneric(scope: MediaRefreshScope, verify: VerifyListing): Promise<boolean> {
+    const roots = this._genericRoots();
+    const format = this._getCompiledPathFormat();
+    if (!this._hass || !roots.length || !format) return false;
+    return this._getGeneric(roots, format).verify(scope, verify);
   }
 
   /** Scoped revalidation after an external change has completed. */

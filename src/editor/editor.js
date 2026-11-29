@@ -3843,6 +3843,16 @@ class CameraGalleryCardEditor extends HTMLElement {
       }, _sig);
     });
 
+    this.shadowRoot.querySelectorAll("input[data-ta-refresh]").forEach((input) => {
+      input.addEventListener("change", () => {
+        const arr = _getThumbActions();
+        const entry = arr[Number(input.dataset.taRefresh)];
+        if (!entry) return;
+        if (input.checked) entry.refresh_media = true;
+        else delete entry.refresh_media;
+        _setThumbActions(arr, false);
+      });
+    });
     this.shadowRoot.querySelectorAll("input[data-ta-confirm]").forEach((input) => {
       input.addEventListener("change", () => {
         const i = Number(input.dataset.taConfirm);
@@ -4605,6 +4615,7 @@ class CameraGalleryCardEditor extends HTMLElement {
                     </div>
                     <div style="grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px;">
                       <span style="font-size:0.82em;">Ask for confirmation</span>
+                      <label><input type="checkbox" data-ta-refresh="${i}" ${a?.refresh_media ? "checked" : ""}> Refresh media after action</label>
                       <label class="cgc-switch"><input type="checkbox" data-ta-confirm="${i}" ${a?.confirmation ? "checked" : ""}><span class="cgc-track"></span></label>
                     </div>
                   </div>

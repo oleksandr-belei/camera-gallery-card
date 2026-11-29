@@ -448,6 +448,8 @@ class CameraGalleryCard extends LitElement {
     this._pillsHideActive = false;
     this._sensorClient = new SensorSourceClient({
       onChange: () => {
+        if (this.config?.thumb_actions?.some((action) => action.refresh_media) && this._isCurrentGallerySelection(this._lastGallerySelection))
+          this._refreshGallerySelection = this._lastGallerySelection;
         this._pipeline?.invalidate();
         this.requestUpdate();
       },
@@ -796,6 +798,7 @@ class CameraGalleryCard extends LitElement {
     };
 
     this._mediaClient = new MediaSourceClient({
+      onFileRemoved: (id, url) => this._posterClient?.retireFile(url, id),
       onChange: (genericRefresh) => {
         if (genericRefresh && this._isCurrentGallerySelection(this._lastGallerySelection)) {
           this._refreshGallerySelection = this._lastGallerySelection;
@@ -1145,6 +1148,11 @@ class CameraGalleryCard extends LitElement {
       selection.video === this._filterVideo && selection.image === this._filterImage;
   }
 
+  _tracksGallerySelection() {
+    return this._mediaClient.usesGenericRefresh() ||
+      this.config?.thumb_actions?.some((action) => action.refresh_media);
+  }
+
   _gallerySelection(filtered, base) {
     const anchor = this._refreshGallerySelection;
     if (this._isCurrentGallerySelection(anchor)) {
@@ -1163,7 +1171,7 @@ class CameraGalleryCard extends LitElement {
     if (!filtered.length || (this._selectedIndex ?? 0) >= filtered.length) this._selectedIndex = 0;
     const idx = Math.max(this._selectedIndex ?? 0, 0);
     const selected = filtered[idx]?.src || "";
-    if (this._mediaClient.usesGenericRefresh()) {
+    if (this._tracksGallerySelection()) {
       this._lastGallerySelection = selected ? {
         src: selected,
         index: this._selectedIndex,
@@ -1199,7 +1207,7 @@ class CameraGalleryCard extends LitElement {
       return;
     }
 
-    const genericRefresh = this._mediaClient.usesGenericRefresh();
+    const genericRefresh = this._tracksGallerySelection();
     const filtered = this._visibleGalleryItems(base.objFiltered);
 
     const selected = genericRefresh
@@ -5428,21 +5436,55 @@ class CameraGalleryCard extends LitElement {
 
   // Runs one user-defined `thumb_actions` entry for `item`, with `url` the
   // item's resolved (browser-reachable) URL. See src/data/thumb-actions.ts.
+  async _callMediaAction(call) {
+    if (!call || !this._hass) throw new Error("Home Assistant action unavailable");
+    await this._hass.callService(call.domain, call.service, call.data, call.target);
+  }
+
   async _runCustomThumbAction(cfg, item, url) {
     const call = buildThumbActionCall(cfg, thumbActionContext(item.src, url));
-    if (!call || !this._hass) return;
-
+    if (!cfg.refresh_media && (!call || !this._hass)) return;
     const confirmText = thumbActionConfirmText(cfg);
     if (confirmText && !window.confirm(confirmText)) return;
-
+    const source = item.src;
+    const day = cfg.refresh_media ? dayKeyFromMs(this._resolveItemMs(source)) : null;
+    const media = isMediaSourceId(source);
+    const config = this.config;
+    const before = cfg.refresh_media
+      ? (media ? await this._mediaClient.beforeMediaAction(source, day) : this._sensorClient.getItems())
+      : null;
+    if (this.config !== config) return;
+    let failure;
     try {
-      await this._hass.callService(call.domain, call.service, call.data, call.target);
-      this.dispatchEvent(new CustomEvent("hass-notification", {
-        bubbles: true, composed: true, detail: { message: `${cfg.name}: done` },
-      }));
+      await this._callMediaAction(call);
     } catch (err) {
-      this._showErrorToast(`${cfg.name} failed`, String(err?.message || err || "Unknown error"));
+      failure = String(err?.message || err || "Unknown error");
     }
+    let detail = "";
+    if (cfg.refresh_media && this.config === config) {
+      let result = "unverified";
+      try {
+        if (media) {
+          result = await this._mediaClient.refreshAfterAction(source, day, before);
+        } else {
+          const after = this._sensorClient.getItems();
+          if (before.length !== after.length || before.some((it, i) => it.src !== after[i]?.src)) {
+            result = "changed";
+            this._posterClient.retireFile(source, source);
+          }
+        }
+      } catch { /* Provider unavailable. Keep the last usable listing. */ }
+      detail = result === "changed" ? "Media listing changed." : result === "unchanged"
+        ? "No change observed in the refreshed listing." : "Media change could not be verified.";
+      this.requestUpdate();
+    }
+    if (failure !== undefined) {
+      this._showErrorToast(`${cfg.name} failed`, [failure, detail].filter(Boolean).join(" "));
+      return;
+    }
+    this.dispatchEvent(new CustomEvent("hass-notification", {
+      bubbles: true, composed: true, detail: {message: [`${cfg.name}: done`, detail].filter(Boolean).join(". ")},
+    }));
   }
 
   async _handleThumbAction(actionId, item) {
@@ -6811,7 +6853,7 @@ class CameraGalleryCard extends LitElement {
     const base = this._computeBaseList();
 
     if (base.rawItems.length) {
-      const genericRefresh = this._mediaClient.usesGenericRefresh();
+      const genericRefresh = this._tracksGallerySelection();
       const cap = this.config?.max_media ?? DEFAULT_MAX_MEDIA;
       const filtered = this._visibleGalleryItems(base.objFiltered);
       const thumbRenderLimit = this._getThumbRenderLimit(cap, usingMediaSource);

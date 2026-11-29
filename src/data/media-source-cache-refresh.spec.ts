@@ -195,6 +195,139 @@ describe("generic Media Source refresh", () => {
     expect(client.getIds()).toContain(recording(NEXT, "090000"));
   });
 
+  it("reports post-action changes independently of favorites and retains data on partial browse", async () => {
+    const { library, client } = await coldStart();
+    const src = recording(FIRST, "080000");
+    const before = client.mutationSnapshot(FIRST);
+    client.state.urlCache.set(src, "/signed-old");
+    library.days.set(FIRST, ["090000"]);
+    expect(await client.refreshAfterAction(src, FIRST, before)).toBe("changed");
+    expect(client.state.urlCache.has(src)).toBe(false);
+    const fresh = recording(FIRST, "090000");
+    expect(await client.refreshAfterAction(fresh, FIRST, client.mutationSnapshot(FIRST))).toBe(
+      "unchanged"
+    );
+    library.incomplete.add(dayFolder(FIRST));
+    expect(await client.refreshAfterAction(fresh, FIRST, client.mutationSnapshot(FIRST))).toBe(
+      "unverified"
+    );
+    expect(client.getIds()).toContain(fresh);
+  });
+
+  it("distinguishes a fully read empty leaf from an unvisited day", async () => {
+    const { library, client } = await coldStart();
+    library.days.set(FIRST, []);
+    await client.refreshGeneric({ dayKeys: [FIRST] });
+    expect(client.mutationSnapshot(FIRST)).toEqual([]);
+    expect(client.mutationSnapshot("2021-02-03")).toBeUndefined();
+    const before = client.mutationSnapshot(FIRST);
+    library.days.set(FIRST, ["081000"]);
+    expect(await client.refreshAfterAction(recording(FIRST, "081000"), FIRST, before)).toBe(
+      "changed"
+    );
+  });
+
+  it("shares a folder read while evaluating opposite predicates independently", async () => {
+    const { client, library } = await coldStart();
+    const scope = { roots: [ROOT], dayKeys: [FIRST] };
+    const id = recording(FIRST, "080000");
+    const results = await Promise.all([
+      client.verifyGeneric(scope, (seen) => seen(id) === false),
+      client.verifyGeneric(scope, (seen) => seen(id) === true),
+    ]);
+    expect(results).toEqual([false, true]);
+    expect(library.calls.filter((path) => path === dayFolder(FIRST))).toHaveLength(1);
+  });
+
+  it("keeps a failed verification scope from vetoing a healthy root", async () => {
+    const other = ROOT + "-other";
+    const library = fakeLibrary([ROOT, other]);
+    const client = open(library)._mediaClient;
+    await at(2);
+    library.incomplete.add(other);
+    const results = await Promise.all([
+      client.verifyGeneric(
+        { roots: [other], dayKeys: [FIRST] },
+        (seen) => seen(recording(FIRST, "080000", other)) === true
+      ),
+      client.verifyGeneric(
+        { roots: [ROOT], dayKeys: [FIRST] },
+        (seen) => seen(recording(FIRST, "080000")) === true
+      ),
+    ]);
+    expect(results).toEqual([false, true]);
+  });
+
+  it.each(["no change", "remove", "unknown baseline", "lost response"])(
+    "observes a refresh-enabled action on a cold historical date: %s",
+    async (operation) => {
+      const { card, library, client } = await coldStart();
+      const date = "2021-02-03";
+      const src = recording(date, "080000");
+      library.days.set(date, ["080000"]);
+      expect(client.mutationSnapshot(date)).toBeUndefined();
+      if (operation === "unknown baseline") library.incomplete.add(ROOT);
+      const view = card as any;
+      view._hass = library.hass;
+      view._selectedDay = FIRST;
+      vi.spyOn(view, "_resolveItemMs").mockReturnValue(Date.parse(date + "T12:00:00Z"));
+      const toast = vi.spyOn(view, "_showErrorToast").mockImplementation(() => {});
+      const service = vi.spyOn(library.hass, "callService").mockImplementation(async () => {
+        library.incomplete.clear();
+        if (operation === "remove" || operation === "lost response") library.days.delete(date);
+        if (operation === "lost response") throw new Error("connection lost");
+      });
+      const notifications: string[] = [];
+      card.addEventListener("hass-notification", (event) =>
+        notifications.push((event as CustomEvent).detail.message)
+      );
+      await view._runCustomThumbAction(
+        { name: "Check", perform_action: "script.example", refresh_media: true },
+        { src },
+        ""
+      );
+      expect(service).toHaveBeenCalledTimes(1);
+      expect(view._selectedDay).toBe(FIRST);
+      if (operation === "lost response") {
+        expect(toast).toHaveBeenCalledWith(
+          "Check failed",
+          expect.stringContaining("Media listing changed")
+        );
+      } else {
+        const detail =
+          operation === "unknown baseline"
+            ? "could not be verified"
+            : operation === "remove"
+              ? "Media listing changed"
+              : "No change observed";
+        expect(notifications[0]).toContain(detail);
+      }
+    }
+  );
+
+  it("keeps default thumbnail dispatch independent of media refresh", async () => {
+    const { card, library } = await coldStart();
+    const view = card as any;
+    const prepare = vi.spyOn(card._mediaClient, "beforeMediaAction");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const service = vi.spyOn(library.hass, "callService").mockRejectedValue("service unavailable");
+    const toast = vi.spyOn(view, "_showErrorToast").mockImplementation(() => {});
+    const action = { name: "Archive", perform_action: "script.example", confirmation: true };
+    const clicked = { src: recording(FIRST, "080000") };
+    view._hass = undefined;
+    await view._runCustomThumbAction(action, clicked, "");
+    view._hass = library.hass;
+    await view._runCustomThumbAction({ ...action, perform_action: "" }, clicked, "");
+    expect(confirm).not.toHaveBeenCalled();
+    expect(service).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+    await view._runCustomThumbAction(action, clicked, "");
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(service).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith("Archive failed", "service unavailable");
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
   it("renders warm data immediately and still revalidates it promptly", async () => {
     const { library, card } = await coldStart();
     card._stopMediaPoll();

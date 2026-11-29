@@ -133,6 +133,8 @@ shell_command:
 > [!NOTE]
 > If your media lives in a folder you added under `media_dirs` (anything other than `local`), the card can't see where that folder is on disk, so `{path}` stays empty. Pass `{media_id}` instead and map it to a path in your script.
 
+Set `refresh_media: true` on a thumbnail action to recheck the media listing after the service returns, including when the service reports an error. The generic media browser refreshes the clicked date across configured roots using the same queue as polling. If the clicked date has no complete cached listing, the card also reads it before calling the action. An unavailable baseline produces an unverified result. The notification distinguishes a changed listing, an unchanged listing, and an unverified result. FileTrack relies on its sensor publishing an updated file list. Integration-specific providers use their normal reload mechanism. Existing actions omit this option by default.
+
 ---
 
 ## Delete setup

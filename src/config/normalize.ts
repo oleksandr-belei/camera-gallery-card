@@ -231,6 +231,7 @@ export interface InputConfig {
 
   // ─── Thumbnail menu ────────────────────────────────────────
   thumb_actions?: {
+    refresh_media?: boolean;
     name: string;
     icon?: string;
     perform_action: string;

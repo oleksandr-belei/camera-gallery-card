@@ -43,6 +43,17 @@ export interface MediaRefreshScope {
   roots?: readonly string[];
 }
 
+/** Only live, complete responses from this batch may establish membership. */
+export type MediaObservation = (id: string) => boolean | undefined;
+type DayListing = (day: string) => readonly MsItem[] | undefined;
+export type VerifyListing = (observed: MediaObservation, listing: DayListing) => boolean;
+type Verification = {
+  work: Work;
+  verify: VerifyListing;
+  accepted: boolean;
+};
+type Commit = (listing: DayListing) => boolean;
+
 interface Options {
   roots: readonly string[];
   format: PathFormat;
@@ -71,22 +82,20 @@ function writeSnapshot(key: string, value: { ts: number }): void {
   }
 }
 
-export function sameItems(a: readonly MsItem[], b: readonly MsItem[]): boolean {
+export function sameItem(item: MsItem, next: MsItem | undefined): boolean {
   return (
-    a.length === b.length &&
-    a.every((item, index) => {
-      const next = b[index];
-      return (
-        next &&
-        item.id === next.id &&
-        item.dtMs === next.dtMs &&
-        item.title === next.title &&
-        item.cls === next.cls &&
-        item.mime === next.mime &&
-        item.thumb === next.thumb
-      );
-    })
+    !!next &&
+    item.id === next.id &&
+    item.dtMs === next.dtMs &&
+    item.title === next.title &&
+    item.cls === next.cls &&
+    item.mime === next.mime &&
+    item.thumb === next.thumb
   );
+}
+
+export function sameItems(a: readonly MsItem[], b: readonly MsItem[]): boolean {
+  return a.length === b.length && a.every((item, i) => sameItem(item, b[i]));
 }
 
 function recentDates(now: number, timeZone: string | undefined): string[] {
@@ -159,6 +168,24 @@ export class GenericMediaRefresh {
   private _running: Promise<void> | null = null;
   private _epoch = 0;
   private _disposed = false;
+  private readonly _checks = new Set<Verification>();
+
+  async verify(scope: MediaRefreshScope, verify: VerifyListing): Promise<boolean> {
+    const dates = new Set(scope.dayKeys);
+    const work: Work = new Map(
+      this._scopeRoots(scope).map((root) => [root, { poll: !dates.size, dates: new Set(dates) }])
+    );
+    if (!work.size || this._disposed) return false;
+    this._supersede();
+    const check = { work, verify, accepted: false };
+    this._checks.add(check);
+    try {
+      await this._schedule([], [], false);
+      return !this._disposed && check.accepted;
+    } finally {
+      this._checks.delete(check);
+    }
+  }
 
   constructor(private readonly _options: Options) {
     const key = _options.calendarKey;
@@ -210,6 +237,19 @@ export class GenericMediaRefresh {
     return this._schedule(this._options.roots, activeDay ? [activeDay] : [], true);
   }
 
+  knownDay(day: string): readonly MsItem[] | undefined {
+    if (this._options.format.directoryDepth === 0) {
+      return this._flatByRoot.size === this._options.roots.length
+        ? (this._days.get(day) ?? [])
+        : undefined;
+    }
+    const entries = this._calendar.byDay.get(day);
+    const leaves = this._leaves.get(day);
+    if (entries?.length && entries.every(({ leafId }) => leaves?.has(leafId)))
+      return this._days.get(day);
+    return undefined;
+  }
+
   day(day: string): Promise<void> {
     if (this._hydrateDay(day)) this._publish();
     if (Date.now() - (this._dayCheckedAt.get(day) ?? -Infinity) < RECENT_CHECK) {
@@ -219,18 +259,27 @@ export class GenericMediaRefresh {
   }
 
   refresh(scope: MediaRefreshScope): Promise<void> {
-    const roots = scope.roots
-      ? this._options.roots.filter((root) => scope.roots?.includes(root))
-      : this._options.roots;
+    const roots = this._scopeRoots(scope);
     if (!roots.length) return Promise.resolve();
     // A refresh after a mutation must make its own observation. Let the
     // current requests settle before starting that batch, ignoring their data.
-    if (this._active.size) {
+    this._supersede();
+    return this._schedule(roots, scope.dayKeys ?? [], !scope.dayKeys?.length);
+  }
+
+  private _scopeRoots(scope: MediaRefreshScope): readonly string[] {
+    const requested = scope.roots;
+    return requested
+      ? this._options.roots.filter((root) => requested.includes(root))
+      : this._options.roots;
+  }
+
+  private _supersede(): void {
+    if (this._running) {
       this._epoch++;
       for (const [root, work] of this._active) this._merge(root, work.dates, work.poll);
       this._active.clear();
     }
-    return this._schedule(roots, scope.dayKeys ?? [], !scope.dayKeys?.length);
   }
 
   private _merge(root: string, dates: Iterable<string>, poll: boolean): void {
@@ -254,12 +303,32 @@ export class GenericMediaRefresh {
     }
     this._running ??= Promise.resolve().then(async () => {
       try {
-        while (this._pending.size && !this._disposed) {
+        while ((this._pending.size || this._checks.size) && !this._disposed) {
           const work = this._pending;
           this._active = work;
           this._pending = new Map();
           const epoch = this._epoch;
-          await this._run(work, () => this._disposed || epoch !== this._epoch);
+          const stale = () => this._disposed || epoch !== this._epoch;
+          // Share physical reads for this wave only. Each verification stages
+          // and validates its own scope, even when another action rejects it.
+          const requests = new Map<string, ReturnType<BrowseFn>>();
+          const read: BrowseFn = (id) => {
+            let request = requests.get(id);
+            if (!request) {
+              request = this._options.browse(id).then(
+                (node) => (complete(node) ? node : null),
+                () => null
+              );
+              requests.set(id, request);
+            }
+            return request;
+          };
+          for (const check of [...this._checks]) {
+            await this._run(check.work, stale, read, check);
+            if (stale()) break;
+            this._checks.delete(check);
+          }
+          if (!stale() && work.size) await this._run(work, stale, read);
           this._active = new Map();
         }
       } finally {
@@ -270,32 +339,59 @@ export class GenericMediaRefresh {
     return this._running;
   }
 
-  private async _run(work: Work, stale: () => boolean): Promise<void> {
-    const requests = new Map<string, ReturnType<BrowseFn>>();
-    const browse: BrowseFn = (id) => {
-      let request = requests.get(id);
-      if (!request) {
-        request = this._options.browse(id).then(
-          (node) => (complete(node) ? node : null),
-          () => null
-        );
-        requests.set(id, request);
+  private async _run(
+    work: Work,
+    stale: () => boolean,
+    read: BrowseFn,
+    check?: Verification
+  ): Promise<void> {
+    const listings = new Map<string, Set<string>>();
+    let incomplete = false;
+    let accepted = true;
+    const commit: Commit = (listing) => {
+      if (!check) return true;
+      const observed: MediaObservation = (id) => {
+        const root = [...work.keys()]
+          .filter((r) => id.startsWith(r.replace(/\/+$/, "") + "/"))
+          .sort((a, b) => b.length - a.length)[0];
+        if (!root) return undefined;
+        let parent = root;
+        for (const part of id.slice(root.replace(/\/+$/, "").length + 1).split("/")) {
+          const children = listings.get(parent);
+          if (!children) return undefined;
+          const next = parent.replace(/\/+$/, "") + "/" + part;
+          if (!children.has(next)) return false;
+          parent = next;
+        }
+        return true;
+      };
+      check.accepted = !incomplete && check.verify(observed, listing);
+      accepted = check.accepted;
+      return accepted;
+    };
+    const browse: BrowseFn = async (id) => {
+      const node = await read(id);
+      if (!node?.children) {
+        incomplete = true;
+        return null;
       }
-      return request;
+      if (check) listings.set(id, new Set(node.children.map((child) => child.media_content_id)));
+      return node;
     };
     const started = Date.now();
     if (this._options.format.directoryDepth === 0) {
-      await this._refreshFlat([...work.keys()], browse, stale);
+      await this._refreshFlat([...work.keys()], browse, stale, commit);
     } else {
-      await this._refreshNested(work, browse, stale, started);
+      await this._refreshNested(work, browse, stale, started, commit);
     }
-    if (!stale()) this._publish(true);
+    if (!stale() && accepted) this._publish(true);
   }
 
   private async _refreshFlat(
     roots: string[],
     browse: BrowseFn,
-    stale: () => boolean
+    stale: () => boolean,
+    commit: Commit
   ): Promise<void> {
     const { format } = this._options;
     const results = await mapWithConcurrency(
@@ -309,7 +405,17 @@ export class GenericMediaRefresh {
       },
       PATH_WALK_CONCURRENCY
     );
-    if (stale()) return;
+    if (
+      stale() ||
+      !commit((day) =>
+        results.flatMap((items) =>
+          (items ?? []).filter(
+            (item) => ((item.dtMs && dayKeyFromMs(item.dtMs)) || UNDATED_BUCKET) === day
+          )
+        )
+      )
+    )
+      return;
     for (const [index, items] of results.entries()) {
       if (items) this._flatByRoot.set(roots[index]!, [...items]);
     }
@@ -333,7 +439,8 @@ export class GenericMediaRefresh {
     work: Work,
     browse: BrowseFn,
     stale: () => boolean,
-    started: number
+    started: number,
+    commit: Commit
   ): Promise<void> {
     const { roots, format, calendarKey } = this._options;
     const recent = recentDates(started, this._options.timeZone());
@@ -476,7 +583,15 @@ export class GenericMediaRefresh {
         if (this._hasItems(day, checks.get(day), calendar)) break;
       }
     }
-    if (stale()) return;
+    if (
+      stale() ||
+      !commit((day) => {
+        if (!dates.has(day)) return undefined;
+        const fresh = checks.get(day);
+        return fresh ? [...fresh.leaves.values()].flatMap((items) => items) : [];
+      })
+    )
+      return;
 
     if (sweep) {
       this._sweepAfter = started + ARCHIVE_INTERVAL;
