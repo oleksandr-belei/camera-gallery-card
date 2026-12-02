@@ -36,7 +36,7 @@ import { filenameFromUrl, resolveDownloadTarget } from "./data/download-target";
 import { galleryState, SKELETON_THUMB_COUNT } from "./data/gallery-state";
 import { buildThumbActionCall, thumbActionConfirmText, thumbActionContext } from "./data/thumb-actions";
 import { PendingPosterCollector, PosterCacheClient } from "./data/poster-cache";
-import { ItemPipelineClient } from "./data/item-pipeline";
+import { ItemPipelineClient, sortItemsByTime } from "./data/item-pipeline";
 import { parseUrlActions } from "./data/url-actions";
 import {
   detectObjectsForSrc,
@@ -893,10 +893,17 @@ class CameraGalleryCard extends LitElement {
     this._stopMediaPoll();
     if (this.config?.source_mode !== "media" && this.config?.source_mode !== "combined") return;
     if (this._mediaClient.usesGenericRefresh() && document.hidden) return;
-    void this._mediaClient.ensureLoaded(this._selectedDay);
+    const poll = () => {
+      if (this._isGlobalFavorites() && this._mediaClient.collection) {
+        void this._mediaClient.collection.scan();
+      } else {
+        void this._mediaClient.ensureLoaded(this._selectedDay);
+      }
+    };
+    poll();
     this._mediaPollInterval = setInterval(() => {
       if (!this._mediaClient.usesGenericRefresh()) this._mediaClient.invalidate();
-      void this._mediaClient.ensureLoaded(this._selectedDay);
+      poll();
     }, 30_000);
   }
 
@@ -929,6 +936,7 @@ class CameraGalleryCard extends LitElement {
     this.addEventListener("pointerdown", this._onCardInteraction, true);
     this.addEventListener("keydown", this._onCardInteraction, true);
     if (navigator.maxTouchPoints > 0) this._showPills(5000);
+    if (this._isGlobalFavorites() && !this._mediaClient.collection) void this._openFavoriteCollection();
     this._startMediaPoll();
     // Idempotent — if hass isn't set yet, returns early; the firstHass branch
     // in `set hass` then catches it. Covers disconnect→reconnect cycles where
@@ -939,6 +947,8 @@ class CameraGalleryCard extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    this._mediaClient.closeCollection();
+    this._collectionBase = null;
     this._pendingFavorite = null;
 
     document.removeEventListener("fullscreenchange", this._onFullscreenChange);
@@ -1166,13 +1176,16 @@ class CameraGalleryCard extends LitElement {
   }
 
   _tracksGallerySelection() {
-    return this._mediaClient.usesGenericRefresh() ||
+    return this._mediaClient.usesGenericRefresh() || this._isGlobalFavorites() ||
       this.config?.thumb_actions?.some((action) => action.refresh_media);
   }
 
   _gallerySelection(filtered, base) {
     const anchor = this._refreshGallerySelection;
-    if (this._isCurrentGallerySelection(anchor)) {
+    if (this._isGlobalFavorites() && this._isCurrentGallerySelection(anchor)) {
+      const at = filtered.findIndex((item) => item.src === anchor.src);
+      this._selectedIndex = at >= 0 ? at : Math.max(0, Math.min(anchor.index, filtered.length - 1));
+    } else if (this._isCurrentGallerySelection(anchor)) {
       if (anchor.removed) return { selected: "", idx: -1 };
       const at = filtered.findIndex((item) => item.src === anchor.src);
       if (at >= 0) this._selectedIndex = at;
@@ -1219,7 +1232,7 @@ class CameraGalleryCard extends LitElement {
     if (this.config?.favorites?.mode !== "media_path") return true;
     const loc = this._favoriteLocation(src);
     const roots = this.config.media_sources || [];
-    return !!loc && !this._mediaClient.conflictingFiles.has(src) &&
+    return !!loc && !this._mediaClient.collection?.conflicts.has(src) && !this._mediaClient.conflictingFiles.has(src) &&
       [src, loc.other].every((id) => roots.some((r) => id.startsWith(folderPrefix(r))));
   }
 
@@ -1243,6 +1256,7 @@ class CameraGalleryCard extends LitElement {
     if (cfg?.mode !== "media_path") {
       const adding = !this._favorites.has(item.src);
       this._favorites.toggle(item.src);
+      if (this._isGlobalFavorites()) { this._pipeline.invalidate(); void this._openFavoriteCollection(); }
       if (adding) this._animateFavorite(element);
       return;
     }
@@ -1310,6 +1324,7 @@ class CameraGalleryCard extends LitElement {
         if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
         if (this._pendingFavorite !== pending) return;
         if (await this._mediaClient.verifyGeneric(scope, (seen) => observedMove(files, true, seen))) {
+          if (day) this._mediaClient.reconcileFavoriteDay(day);
           if (!file.saved) {
             await this.updateComplete;
             const tile = Array.from(this.renderRoot?.querySelectorAll(".tthumb") || [])
@@ -1337,7 +1352,7 @@ class CameraGalleryCard extends LitElement {
     if (!this._hass || !this.config) return;
 
     const usingMediaSource = this.config?.source_mode === "media" || this.config?.source_mode === "combined";
-    const base = this._pipeline.getBaseList();
+    const base = this._computeBaseList();
 
     if (!base.rawItems.length) {
       if (this._isCurrentGallerySelection(this._refreshGallerySelection)) {
@@ -1611,7 +1626,7 @@ class CameraGalleryCard extends LitElement {
 
     const visibleThumbIds = usingMediaSource
       ? filtered
-          .slice(0, thumbRenderLimit)
+          .slice(this._collectionOffset(), this._collectionOffset() + thumbRenderLimit)
           .map((x) => String(x?.src || ""))
           .filter((src) => src && isMediaSourceId(src))
       : [];
@@ -4534,7 +4549,7 @@ class CameraGalleryCard extends LitElement {
 
       case "index_counter":
         return html`<div class="gallery-pill live-pill-btn gallery-pill--wide gallery-pill--info">
-          <span>${ctx.idx + 1}/${ctx.filtered.length}</span>
+          <span>${ctx.idx + 1}/${this._isGlobalFavorites() && this._mediaClient.collection?.complete === false ? "…" : ctx.filtered.length}</span>
         </div>`;
 
       case "autoplay_all": {
@@ -6107,14 +6122,66 @@ class CameraGalleryCard extends LitElement {
     return this._pipeline.getItems();
   }
 
+  _isGlobalFavorites() {
+    return this._filterFavorites && this.config?.favorites?.scope === "all";
+  }
+
+  _openFavoriteCollection() {
+    this._collectionBase = null;
+    return this._mediaClient.openCollection(Array.from(this._favorites.values()));
+  }
+
   _computeBaseList() {
-    return this._pipeline.getBaseList();
+    const base = this._pipeline.getBaseList();
+    if (!this._isGlobalFavorites()) return base;
+    if (this._collectionBase?.base === base && this._collectionBase.filters === this._objectFilters)
+      return this._collectionBase.result;
+    const collection = this._mediaClient.collection;
+    const ids = new Set(collection?.items.keys());
+    if (this.config.favorites.mode !== "media_path") {
+      // Generic folders can verify stored IDs. Other providers may only
+      // expose a window of recent events, so retain their stored references.
+      const roots = this._mediaClient.usesGenericRefresh()
+        ? this.config.media_sources.filter((root) => !root.startsWith("media-source://frigate/"))
+        : [];
+      for (const src of this._favorites.values()) {
+        if (!collection || !roots.some((root) => src.startsWith(folderPrefix(root)))) ids.add(src);
+      }
+    }
+    const entries = Array.from(ids, (src) => ({src, dtMs:this._resolveItemMs(src)}));
+    const sorted = sortItemsByTime(entries, "newest");
+    const objFiltered = sorted.filter((it) => this._matchesObjectFilter(it.src));
+    const videoCount = objFiltered.filter((it) => this._isVideoForSrc(it.src)).length;
+    const result = { ...base, rawItems:sorted, dayFiltered:sorted, objFiltered, allWithDay:sorted,
+      videoCount, imageCount:objFiltered.length - videoCount };
+    this._collectionBase = {base, filters:this._objectFilters, result};
+    return result;
+  }
+
+  _collectionText(key) {
+    const language = resolveLocale(this._hass)?.split("-")[0];
+    const words = language === "uk"
+      ? {title:"Обране", empty:"Немає обраних записів.", loading:"Завантаження…", partial:"Не вдалося прочитати всі каталоги.", prev:"Попередня сторінка", next:"Наступна сторінка"}
+      : {title:"Favorites", empty:"No favorites.", loading:"Checking favorites…", partial:"Some folders could not be read.", prev:"Previous page", next:"Next page"};
+    return words[key];
+  }
+
+  _selectCollectionPage(index) {
+    this._refreshGallerySelection = this._lastGallerySelection = null;
+    this._selectedIndex = index;
+    this._pendingScrollToI = index;
+    this.requestUpdate();
+  }
+
+  _collectionOffset(index = this._selectedIndex) {
+    const size = this.config?.max_media ?? DEFAULT_MAX_MEDIA;
+    return this._isGlobalFavorites() ? Math.floor(Math.max(0,index || 0) / size) * size : 0;
   }
 
   _visibleGalleryItems(items) {
     const filtered = this._filterGalleryItems(items);
     const cap = this.config?.max_media ?? DEFAULT_MAX_MEDIA;
-    return this._injectExpandedClusterMembers(filtered.slice(0, cap));
+    return this._isGlobalFavorites() ? filtered : this._injectExpandedClusterMembers(filtered.slice(0, cap));
   }
 
   _currentFilteredItems() {
@@ -6351,7 +6418,7 @@ class CameraGalleryCard extends LitElement {
     // Pre-toggle slice — the pipeline's cached base list reflects the
     // current `_objectFilters`. We need the selected src under the current
     // filter set to figure out where it lands after the toggle.
-    const base = this._pipeline.getBaseList();
+    const base = this._computeBaseList();
     const currentFiltered = base.dayFiltered.filter((x) =>
       this._matchesObjectFilterValue(x.src, currentFilters)
     );
@@ -6406,14 +6473,42 @@ class CameraGalleryCard extends LitElement {
   }
 
   _toggleFilterFavorites() {
+    const global = this.config?.favorites?.scope === "all";
+    const strip = this.renderRoot?.querySelector(".tthumbs");
+    if (global && !this._filterFavorites) {
+      this._returnFromCollection = {
+        src: this._currentFilteredItems().items[this._selectedIndex ?? 0]?.src,
+        index: this._selectedIndex ?? 0, left: strip?.scrollLeft ?? 0, top: strip?.scrollTop ?? 0,
+        day: this._selectedDay, activeDay: this._computeBaseList().activeDay,
+      };
+    }
     this._filterFavorites = !this._filterFavorites;
     this._selectedIndex = 0;
+    this._refreshGallerySelection = this._lastGallerySelection = null;
     this._pendingScrollToI = null;
     this._forceThumbReset = true;
+    if (this._isGlobalFavorites()) void this._openFavoriteCollection();
+    else if (global) {
+      this._mediaClient.closeCollection();
+      this._collectionBase = null;
+      const previous = this._returnFromCollection;
+      if (previous) {
+        const currentDay = this._pipeline.getBaseList().activeDay;
+        this._selectedDay = previous.day ?? (previous.activeDay !== currentDay ? previous.activeDay : undefined);
+        const items = this._currentFilteredItems().items;
+        const index = items.findIndex((it) => it.src === previous.src);
+        this._selectedIndex = index >= 0 ? index : Math.max(0,Math.min(previous.index,items.length - 1));
+        this.requestUpdate();
+        this.updateComplete.then(() => requestAnimationFrame(() => {
+          const restored = this.renderRoot?.querySelector(".tthumbs");
+          if (restored) { restored.scrollLeft = previous.left; restored.scrollTop = previous.top; }
+        }));
+      }
+      this._returnFromCollection = null;
+      void this._mediaClient.ensureLoaded(this._selectedDay);
+    }
     this.requestUpdate();
   }
-
-  // ─── Selection / bulk delete ──────────────────────────────────────
 
   async _bulkDelete(selectedSrcList) {
     if (!this.config?.allow_bulk_delete) return;
@@ -6782,6 +6877,8 @@ class CameraGalleryCard extends LitElement {
     if (this.config.favorites?.mode !== "media_path") this._favorites.load(this.config);
     this._sensorClient.load(this.config);
     this._mediaClient.load(this.config);
+    if (this._isGlobalFavorites()) void this._openFavoriteCollection();
+    else if (this._mediaClient.collection) this._mediaClient.closeCollection();
     this._posterClient.load(this.config);
     // Re-derive mic audio constraints + ICE config; takes effect on the
     // next start(). If the user un-set the mic stream for the currently
@@ -6953,7 +7050,7 @@ class CameraGalleryCard extends LitElement {
     // returns immediately when the day is already cached, so this is cheap.
     // Also prefetch the adjacent days so left/right arrow navigation feels
     // instant.
-    if (dayChanged || changedProps.has("config")) {
+    if (!this._isGlobalFavorites() && (dayChanged || changedProps.has("config"))) {
       const mode = this.config?.source_mode;
       if (mode === "media" || mode === "combined") {
         const activeDay = this._selectedDay;
@@ -7032,10 +7129,11 @@ class CameraGalleryCard extends LitElement {
 
       this._scheduleVisibleMediaWork(selected, filtered, idx, usingMediaSource);
 
-      const visibleThumbSlice = filtered.slice(0, thumbRenderLimit);
+      const offset = this._collectionOffset(idx);
+      const visibleThumbSlice = filtered.slice(offset, offset + thumbRenderLimit);
       const posterWorkSlice = filtered.slice(
-        0,
-        Math.min(filtered.length, thumbRenderLimit + 6)
+        offset,
+        Math.min(filtered.length, offset + thumbRenderLimit + 6)
       );
 
       // Skip the per-cycle poster scheduling when nothing observable
@@ -7162,7 +7260,7 @@ class CameraGalleryCard extends LitElement {
     // thumbs strip / filter chips; `galleryLoading` keeps them as skeletons.
     const {
       loading: galleryLoading,
-      liveOnly: liveOnlyView,
+      liveOnly: emptyLiveView,
       emptyMessage,
     } = galleryState({
       itemCount: rawItems.length,
@@ -7171,14 +7269,15 @@ class CameraGalleryCard extends LitElement {
       hasLive: this._hasLiveConfig(),
     });
 
-    if (emptyMessage) {
+    const liveOnlyView = emptyLiveView && this.config.favorites?.scope !== "all";
+    if (emptyMessage && this.config.favorites?.scope !== "all") {
       return html`<div class="empty">${emptyMessage}</div>`;
     }
 
     const { days, newestDay, activeDay, objFiltered, videoCount, imageCount } = base;
 
     const showTypeFilter = videoCount > 0 && imageCount > 0;
-    if (!showTypeFilter) { this._filterVideo = false; this._filterImage = false; }
+    if (!showTypeFilter && !this._isGlobalFavorites()) { this._filterVideo = false; this._filterImage = false; }
 
     const cap = this.config?.max_media ?? DEFAULT_MAX_MEDIA;
     const filtered = this._visibleGalleryItems(objFiltered);
@@ -7190,7 +7289,7 @@ class CameraGalleryCard extends LitElement {
 
     const thumbs =
       THUMBS_ENABLED && filtered.length
-        ? filtered.slice(0, thumbRenderLimit).map((it, i) => ({ ...it, i }))
+        ? filtered.slice(this._collectionOffset(idx), this._collectionOffset(idx) + thumbRenderLimit).map((it, i) => ({ ...it, i: i + this._collectionOffset(idx) }))
         : [];
 
     let selectedUrl = selected;
@@ -7396,6 +7495,16 @@ class CameraGalleryCard extends LitElement {
               : html``}
 
             ${thumbsBlock}
+        ${this._isGlobalFavorites() && filtered.length > cap ? html`
+          <div class="datepill" role="group" aria-label=${this._collectionText("title")}>
+            <button class="iconbtn" title=${this._collectionText("prev")} ?disabled=${idx < cap}
+              @click=${() => this._selectCollectionPage(this._collectionOffset(idx) - cap)}>
+              <ha-icon icon="mdi:chevron-left"></ha-icon></button>
+            <span>${new Intl.NumberFormat(resolveLocale(this._hass)).format(1 + Math.floor(idx / cap))}</span>
+            <button class="iconbtn" title=${this._collectionText("next")} ?disabled=${this._collectionOffset(idx) + cap >= filtered.length}
+              @click=${() => this._selectCollectionPage(this._collectionOffset(idx) + cap)}>
+              <ha-icon icon="mdi:chevron-right"></ha-icon></button>
+          </div>` : null}
           ` : html``}
 
           ${previewAtBottom && showPreviewSection
@@ -7916,7 +8025,10 @@ class CameraGalleryCard extends LitElement {
                     const objIcon = objectIcon(obj, this._customIcons, "mdi:magnify");
                     const objColor = objectColor(obj, this.config?.object_colors ?? {});
 
-                    const tBarLeft = tTime;
+                    const showThumbDate = this._isGlobalFavorites() && !!it.dayKey;
+                    const tBarLeft = showThumbDate
+                      ? html`<span>${formatDayNumeric(it.dayKey, this._hass?.locale)}</span><span>${tTime}</span>`
+                      : tTime;
 
                     const barPos = this.config?.thumb_bar_position || "bottom";
                     const showBar = barPos !== "hidden" && (!!tBarLeft || !!objIcon);
@@ -8009,7 +8121,7 @@ class CameraGalleryCard extends LitElement {
 
                         ${showBar
                           ? html`
-                              <div class="tbar ${barPos}">
+                              <div class="tbar ${barPos} ${showThumbDate ? "with-date" : ""}">
                                 <div class="tbar-left">${tBarLeft || "—"}</div>
                                 ${objIcon
                                   ? html`
@@ -8090,7 +8202,7 @@ class CameraGalleryCard extends LitElement {
               ? html`
                   <div class="thumbs-empty-state">
                     ${this._filterFavorites
-                      ? "No favorites for this day."
+                      ? (this._isGlobalFavorites() ? (this._mediaClient.collection?.complete === false ? this._collectionText(this._mediaClient.collection.partial ? "partial" : "loading") : this._collectionText("empty")) : "No favorites for this day.")
                       : `No ${filterLabelList(this._objectFilters)} media for this day.`}
                   </div>
                 `
@@ -8123,29 +8235,38 @@ class CameraGalleryCard extends LitElement {
       .map((e) => ({ id: e.id, order: typeof orderMap[e.id] === "number" ? orderMap[e.id] : e.defaultOrder }))
       .sort((a, b) => a.order - b.order || TOOLBAR_CATALOG.findIndex(c => c.id === a.id) - TOOLBAR_CATALOG.findIndex(c => c.id === b.id))
       .map((x) => x.id);
-    const datepillBlock = useDatePicker ? html`
-      <div class="datepill has-filters" role="group" aria-label="Day navigation">
-        <div class="dateinfo datepick" @click=${() => this._openDatePicker(days)} title="Select date">
-          <span class="txt">${currentForNav ? formatDay(currentForNav, this._hass?.locale) : "—"}</span>
+    const global = this._isGlobalFavorites();
+    const title = this._collectionText("title");
+    const count = global ? this._computeBaseList().rawItems.length : 0;
+    const scanned = this._mediaClient.collection?.complete ?? true;
+    const number = (value) => new Intl.NumberFormat(resolveLocale(this._hass)).format(value);
+    const label = global
+      ? `${title} · ${scanned ? number(count) : "…"}${this._mediaClient.collection?.partial ? " · " + this._collectionText("partial") : ""}`
+      : currentForNav ? formatDay(currentForNav, this._hass?.locale) : "—";
+    const pickDate = !global && useDatePicker;
+    const stepDate = !global && !useDatePicker;
+    const datepillBlock = html`
+      <div class="datepill ${useDatePicker ? "has-filters" : ""}" role="group"
+        aria-label=${global ? title : "Day navigation"}>
+        ${stepDate ? html`
+          <button class="iconbtn" ?disabled=${!canPrev} @click=${() => this._stepDay(+1, days, currentForNav)} aria-label="Previous day" title="Previous day">
+            <ha-icon icon="mdi:chevron-left"></ha-icon>
+          </button>` : null}
+        <div class="dateinfo ${pickDate ? "datepick" : ""}"
+          @click=${pickDate ? () => this._openDatePicker(days) : null}
+          title=${global ? label : pickDate ? "Select date" : "Selected day"}>
+          <span class="txt">${label}</span>
         </div>
-      </div>
-    ` : html`
-      <div class="datepill" role="group" aria-label="Day navigation">
-        <button class="iconbtn" ?disabled=${!canPrev} @click=${() => this._stepDay(+1, days, currentForNav)} aria-label="Previous day" title="Previous day">
-          <ha-icon icon="mdi:chevron-left"></ha-icon>
-        </button>
-        <div class="dateinfo" title="Selected day">
-          <span class="txt">${currentForNav ? formatDay(currentForNav, this._hass?.locale) : "—"}</span>
-        </div>
-        <button class="iconbtn" ?disabled=${!canNext} @click=${() => this._stepDay(-1, days, currentForNav)} aria-label="Next day" title="Next day">
-          <ha-icon icon="mdi:chevron-right"></ha-icon>
-        </button>
+        ${stepDate ? html`
+          <button class="iconbtn" ?disabled=${!canNext} @click=${() => this._stepDay(-1, days, currentForNav)} aria-label="Next day" title="Next day">
+            <ha-icon icon="mdi:chevron-right"></ha-icon>
+          </button>` : null}
       </div>
     `;
     const renderToolbarBtn = (id) => {
       switch (id) {
         case "today":
-          if (this.config?.show_today === false) return null;
+          if (global || this.config?.show_today === false) return null;
           return html`
             <div class="seg" role="tablist" aria-label="Filter">
               <button

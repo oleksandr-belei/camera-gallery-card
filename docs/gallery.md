@@ -84,6 +84,19 @@ Choose **Gallery → Favorites** in the visual editor to enter the same settings
 
 A dotted ring marks the pending star. The card checks fresh folder listings before calling the action and after it returns. It checks both locations for the recording and any known paired thumbnail. Delayed moves trigger bounded read retries. A service error or timeout can still be followed by a confirmed move. If confirmation fails, inspect the files and refresh before retrying. An absent or incomplete provider response cannot confirm removal. Other visible clients revalidate their current date on the existing polling schedule and when the page becomes visible. The Favorites filter respects the selected date and other gallery filters.
 
+### Favorites across dates
+
+Set `favorites.scope: all` to open the star filter as a collection across dates. The default, `day`, keeps the selected day filter. For browser-local stars this is sufficient:
+
+```yaml
+favorites:
+  scope: all
+```
+
+For server-backed stars add `scope: all` alongside `mode: media_path`. The **Gallery → Favorites** editor offers both scopes. The collection sorts newest first, shows localized dates and times, and uses `max_media` for each page of thumbnails. The collection heading shows an ellipsis until enumeration finishes. Navigation and playback follow the filtered order across pages. Closing Favorites returns to the previous gallery day.
+
+A server collection reads only the configured saved folders. The initial scan publishes batches; subsequent foreground polls revisit the whole saved tree in bounded portions, including historical folders and newly created branches. A change near the end of a large tree can take multiple normal poll intervals. Incomplete listings keep the last usable contents and withhold the total. No additional polling timer is required. Local file-based stars also read companion folders for their dates to pair native posters; providers without browsable folders retain their stored references, whose targets may have expired. Local stars are scoped to the browser.
+
 ## Object filters
 
 Supported built-in filters:

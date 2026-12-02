@@ -3777,7 +3777,9 @@ class CameraGalleryCardEditor extends HTMLElement {
         event.preventDefault();
         const error = favoriteForm.querySelector("[role=alert]");
         try {
-          if (fields.mode.value === "local") {
+          if (fields.mode.value === "local" && fields.scope.value === "all") {
+            this._set("favorites", { mode: "local", scope: "all" });
+          } else if (fields.mode.value === "local") {
             const next = { ...this._config };
             delete next.favorites;
             this._config = next;
@@ -3785,6 +3787,7 @@ class CameraGalleryCardEditor extends HTMLElement {
           } else {
             const cfg = { mode: "media_path", normal_prefix: fields.normal_prefix.value.trim(),
               saved_prefix: fields.saved_prefix.value.trim() };
+            if (fields.scope.value === "all") cfg.scope = "all";
             for (const key of ["save_action", "restore_action"]) {
               const options = JSON.parse(fields[key + "_options"].value || "{}");
               if (!options || Array.isArray(options) || typeof options !== "object")
@@ -4626,6 +4629,10 @@ class CameraGalleryCardEditor extends HTMLElement {
           <select class="ed-input" name="mode">
             <option value="local">Local browser</option><option value="media_path" ${pathMode ? "selected" : ""}>Media path</option>
           </select>
+        </label>
+        <label>Favorites scope
+          <select name="scope" class="ed-input"><option value="day">Selected day</option>
+          <option value="all" ${favorites?.scope === "all" ? "selected" : ""}>All dates</option></select>
         </label>
         <fieldset name="settings" ${pathMode ? "" : "hidden disabled"}>
           ${[["normal_prefix", "Normal media-source prefix"], ["saved_prefix", "Saved media-source prefix"]].map(([key, label]) =>
