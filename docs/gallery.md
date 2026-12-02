@@ -56,6 +56,34 @@ The timeline gallery: preview, thumbnails, filters, favorites, the long-press me
 - Download
 - Long-press action menu
 
+## Favorites
+
+### Server-backed favorites
+
+By default each browser stores its stars locally. To share stars across clients, configure two browsable media-source folder prefixes and the actions that move files between them. Include the normal and saved recording and snapshot folders in `media_sources`. Both trees must use the configured `path_datetime_format` and preserve the entire relative path of each moved file. Use generic folder sources in media or combined mode. Items outside the mapping cannot be starred.
+
+```yaml
+show_favorite: true
+favorites:
+  mode: media_path
+  normal_prefix: "media-source://media_source/local/events/"
+  saved_prefix: "media-source://media_source/local/events/saved/"
+  save_action:
+    perform_action: script.archive_event
+    data:
+      operation: save
+      path: "{path}"
+  restore_action:
+    perform_action: script.archive_event
+    data:
+      operation: restore
+      path: "{path}"
+```
+
+Choose **Gallery → Favorites** in the visual editor to enter the same settings. Actions support the thumbnail menu placeholders, optional `target` and `confirmation`. For sources with no filesystem mapping use `{media_id}`. The service implementation is responsible for moving the recording and its paired thumbnail. Concurrent actions from different devices should be safe to repeat for the same source path.
+
+A dotted ring marks the pending star. The card checks fresh folder listings before calling the action and after it returns. It checks both locations for the recording and any known paired thumbnail. Delayed moves trigger bounded read retries. A service error or timeout can still be followed by a confirmed move. If confirmation fails, inspect the files and refresh before retrying. An absent or incomplete provider response cannot confirm removal. Other visible clients revalidate their current date on the existing polling schedule and when the page becomes visible. The Favorites filter respects the selected date and other gallery filters.
+
 ## Object filters
 
 Supported built-in filters:

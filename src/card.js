@@ -15,6 +15,7 @@ import {
   objectColor,
   objectIcon,
 } from "./data/object-filters";
+import { favoriteLocation, folderPrefix, observedMove } from "./data/media-path-favorites";
 import { FavoritesStore } from "./data/favorites";
 import { parseServiceParts, SensorSourceClient } from "./data/sensor-source";
 import { isMediaSourceId, keyFromRoots as msKeyFromRoots, MediaSourceClient } from "./data/media-walker";
@@ -798,10 +799,25 @@ class CameraGalleryCard extends LitElement {
     };
 
     this._mediaClient = new MediaSourceClient({
+      canPublishBackground: () => !this._pendingFavorite,
       onFileRemoved: (id, url) => this._posterClient?.retireFile(url, id),
       onChange: (genericRefresh) => {
         if (genericRefresh && this._isCurrentGallerySelection(this._lastGallerySelection)) {
-          this._refreshGallerySelection = this._lastGallerySelection;
+          const anchor = this._lastGallerySelection;
+          const location = this._favoriteLocation(anchor.src);
+          if (location && !this._mediaClient.state.listIndex.has(anchor.src) &&
+              this._mediaClient.state.listIndex.has(location.other)) {
+            if (this._filterFavorites && location.saved) {
+              this._refreshGallerySelection = this._lastGallerySelection = null;
+              // Keep the next visible item at this index, or the previous last one.
+              this._pipeline?.invalidate();
+              this._selectedIndex = Math.max(0, Math.min(anchor.index, this._currentFilteredItems().items.length - 1));
+            } else {
+              this._refreshGallerySelection = { ...anchor, src: location.other };
+            }
+          } else {
+            this._refreshGallerySelection = anchor;
+          }
         }
         // Audit-fix #1: object detection caches `src → ObjectFilter`. When
         // the media client re-resolves a media-source ID the recorded
@@ -923,6 +939,7 @@ class CameraGalleryCard extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    this._pendingFavorite = null;
 
     document.removeEventListener("fullscreenchange", this._onFullscreenChange);
     document.removeEventListener("webkitfullscreenchange", this._onFullscreenChange);
@@ -1188,9 +1205,132 @@ class CameraGalleryCard extends LitElement {
     return { selected, idx };
   }
 
+  _favoriteLocation(src) {
+    const cfg = this.config?.favorites;
+    return cfg?.mode === "media_path" ? favoriteLocation(src, cfg) : null;
+  }
+
+  _isFavorite(src) {
+    return this.config?.favorites?.mode === "media_path"
+      ? !!this._favoriteLocation(src)?.saved : this._favorites.has(src);
+  }
+
+  _canFavorite(src) {
+    if (this.config?.favorites?.mode !== "media_path") return true;
+    const loc = this._favoriteLocation(src);
+    const roots = this.config.media_sources || [];
+    return !!loc && !this._mediaClient.conflictingFiles.has(src) &&
+      [src, loc.other].every((id) => roots.some((r) => id.startsWith(folderPrefix(r))));
+  }
+
+  _animateFavorite(element) {
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+    try {
+      element?.animate(
+        [
+          { transform: "scale(1) rotate(0deg)",     filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.6))" },
+          { transform: "scale(2.2) rotate(-14deg)", filter: "drop-shadow(0 0 22px gold) drop-shadow(0 0 10px gold) drop-shadow(0 1px 2px rgba(0,0,0,0.6))", offset: 0.45 },
+          { transform: "scale(1) rotate(0deg)",     filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.6))" },
+        ],
+        { duration: 380, easing: "cubic-bezier(.34, 1.56, .64, 1)" }
+      );
+    } catch (_) { /* WAAPI not supported — silently skip */ }
+  }
+
+  async _toggleFavorite(item, element) {
+    if (this._pendingFavorite || !this._canFavorite(item.src)) return;
+    const cfg = this.config?.favorites;
+    if (cfg?.mode !== "media_path") {
+      const adding = !this._favorites.has(item.src);
+      this._favorites.toggle(item.src);
+      if (adding) this._animateFavorite(element);
+      return;
+    }
+
+    const file = favoriteLocation(item.src, cfg);
+    const action = file.saved ? cfg.restore_action : cfg.save_action;
+    const name = file.saved ? "Restore" : "Save";
+    const confirm = thumbActionConfirmText({ ...action, name });
+    if (confirm && !window.confirm(confirm)) return;
+    const day = dayKeyFromMs(this._resolveItemMs(item.src));
+    const scope = {
+      dayKeys: day ? [day] : [],
+      roots: this.config.media_sources.filter((root) => [cfg.normal_prefix, cfg.saved_prefix]
+        .some((prefix) => folderPrefix(root).startsWith(folderPrefix(prefix)) ||
+          folderPrefix(prefix).startsWith(folderPrefix(root)))),
+    };
+    const pending = { key: file.key };
+    this._pendingFavorite = pending;
+    this.requestUpdate();
+    try {
+      const initialPair = this._mediaClient.getPairedThumbs().get(file.src);
+      const files = [file];
+      const addPair = (src) => {
+        if (!src || files.some((f) => f.src === src)) return;
+        const pair = favoriteLocation(src, cfg);
+        if (!pair || pair.saved !== file.saved || !this._canFavorite(src)) {
+          throw new Error("The paired thumbnail is outside the configured move or has conflicting copies.");
+        }
+        files.push(pair);
+      };
+      addPair(initialPair);
+      if (!await this._mediaClient.verifyGeneric(scope, (seen) => observedMove(files, false, seen))) {
+        throw new Error("Could not verify the original files. Refresh the gallery and try again.");
+      }
+      if (this._pendingFavorite !== pending) return;
+      if (!this._canFavorite(file.src)) throw new Error("Ambiguous recording or snapshot.");
+      const freshPair = this._mediaClient.getPairedThumbs().get(file.src);
+      addPair(freshPair);
+      if (freshPair && freshPair !== initialPair &&
+          !await this._mediaClient.verifyGeneric(scope, (seen) => observedMove(files, false, seen))) {
+        throw new Error("Could not verify the paired thumbnail.");
+      }
+      if (this._pendingFavorite !== pending) return;
+      const usesUrl = JSON.stringify([action.data, action.target]).includes("{url}");
+      const url = usesUrl ? await this._mediaClient.resolve(file.src) : "";
+      if (this._pendingFavorite !== pending) return;
+      if (usesUrl && !url) throw new Error("Could not resolve the media URL.");
+      scope.roots = scope.roots.filter((root) => files.some(({ src, other }) =>
+        src.startsWith(folderPrefix(root)) || other.startsWith(folderPrefix(root))));
+      let serviceError;
+      let timeout;
+      try {
+        await Promise.race([
+          this._callMediaAction(buildThumbActionCall(action, thumbActionContext(item.src, url))),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("Action response timed out")), 65_000);
+          }),
+        ]);
+      } catch (err) {
+        serviceError = err;
+      } finally {
+        clearTimeout(timeout);
+      }
+      for (const delay of [0, 750, 2000]) {
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (this._pendingFavorite !== pending) return;
+        if (await this._mediaClient.verifyGeneric(scope, (seen) => observedMove(files, true, seen))) {
+          if (!file.saved) {
+            await this.updateComplete;
+            const tile = Array.from(this.renderRoot?.querySelectorAll(".tthumb") || [])
+              .find((el) => el.dataset.lazySrc === file.other);
+            this._animateFavorite(tile?.querySelector(".fav-btn"));
+          }
+          return;
+        }
+      }
+      throw new Error(["Move not confirmed for all files.", serviceError?.message].filter(Boolean).join(" "));
+    } catch (err) {
+      if (this._pendingFavorite === pending) this._showErrorToast(name, String(err?.message || err));
+    } finally {
+      if (this._pendingFavorite === pending) this._pendingFavorite = null;
+      this.requestUpdate();
+    }
+  }
+
   _filterGalleryItems(items) {
     return items.filter((item) => this._matchesTypeFilter(item.src) &&
-      (!this._filterFavorites || this._favorites.has(item.src)));
+      (!this._filterFavorites || this._isFavorite(item.src)));
   }
 
   _syncPreviewPlaybackFromState() {
@@ -4381,6 +4521,7 @@ class CameraGalleryCard extends LitElement {
   }
 
   _renderGalleryPillById(id, ctx) {
+    if (ctx.noResultsForFilter) return null;
     switch (id) {
       case "object_indicator": {
         const obj = this._objectForSrc(ctx.selected);
@@ -6637,7 +6778,8 @@ class CameraGalleryCard extends LitElement {
 
     this.config = nextConfig;
     this._customIcons = customIcons;
-    this._favorites.load(this.config);
+    this._pendingFavorite = null;
+    if (this.config.favorites?.mode !== "media_path") this._favorites.load(this.config);
     this._sensorClient.load(this.config);
     this._mediaClient.load(this.config);
     this._posterClient.load(this.config);
@@ -7710,7 +7852,7 @@ class CameraGalleryCard extends LitElement {
         <div
           class="tthumbs-wrap ${isVerticalThumbs ? "vertical" : "horizontal"} ${noResultsForFilter ? "empty" : ""}"
         >
-          <div class="scroll-time-pill ${this._scrollPillVisible ? "visible" : ""}" aria-hidden="true">${this._scrollPillText}</div>
+          ${thumbs.length ? html`<div class="scroll-time-pill ${this._scrollPillVisible ? "visible" : ""}" aria-hidden="true">${this._scrollPillText}</div>` : null}
           ${thumbs.length
             ? html`
                 <div
@@ -7888,31 +8030,20 @@ class CameraGalleryCard extends LitElement {
 
                         ${this.config?.show_favorite === false ? html`` : html`
                         <div
-                          class="fav-btn ${this._favorites.has(it.src) ? 'on' : ''}"
+                          class="fav-btn ${this._isFavorite(it.src) ? 'on' : ''}"
+                          aria-pressed="${this._isFavorite(it.src)}"
+                          aria-busy="${this._pendingFavorite?.key === this._favoriteLocation(it.src)?.key && !!this._pendingFavorite}"
+                          aria-disabled="${!!this._pendingFavorite || !this._canFavorite(it.src)}"
                           @click=${(e) => {
                             e.stopPropagation();
-                            const wasOn = this._favorites.has(it.src);
-                            this._favorites.toggle(it.src);
-                            // Star-pop animation when *adding* a favourite — skip on removal so
-                            // accidental clicks don't get a celebratory burst.
-                            if (!wasOn && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-                              try {
-                                e.currentTarget.animate(
-                                  [
-                                    { transform: "scale(1) rotate(0deg)",     filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.6))" },
-                                    { transform: "scale(2.2) rotate(-14deg)", filter: "drop-shadow(0 0 22px gold) drop-shadow(0 0 10px gold) drop-shadow(0 1px 2px rgba(0,0,0,0.6))", offset: 0.45 },
-                                    { transform: "scale(1) rotate(0deg)",     filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.6))" },
-                                  ],
-                                  { duration: 380, easing: "cubic-bezier(.34, 1.56, .64, 1)" }
-                                );
-                              } catch (_) { /* WAAPI not supported — silently skip */ }
-                            }
+                            void this._toggleFavorite(it, e.currentTarget);
                           }}
                           @pointerdown=${(e) => e.stopPropagation()}
                           role="button"
-                          title="Favorite"
+                          title=${this._canFavorite(it.src) ? "Favorite" :
+                            "Favorite unavailable: check the source, destination and paired files"}
                         >
-                          <ha-icon icon="${this._favorites.has(it.src) ? 'mdi:star' : 'mdi:star-outline'}"></ha-icon>
+                          <ha-icon icon="${this._isFavorite(it.src) ? 'mdi:star' : 'mdi:star-outline'}"></ha-icon>
                         </div>
                         `}
 

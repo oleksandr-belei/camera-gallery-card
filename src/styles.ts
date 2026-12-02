@@ -2639,6 +2639,16 @@ export const cardStyles = css`
     bottom: auto;
   }
 
+  .fav-btn[aria-disabled="true"] {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .fav-btn[aria-busy="true"] {
+    cursor: progress;
+    opacity: 1;
+    outline: 2px dotted currentColor;
+    border-radius: 50%;
+  }
   .fav-btn.on {
     color: gold;
   }

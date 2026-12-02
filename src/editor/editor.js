@@ -3,6 +3,7 @@
  * Moved out of index.js unchanged.
  */
 
+import { normalizeConfig } from "../config/normalize";
 import { dump as yamlDump } from "js-yaml";
 import { STYLE_SECTIONS } from "../config/styling-config";
 import { migrateLegacyKeys } from "../config/normalize";
@@ -3765,6 +3766,41 @@ class CameraGalleryCardEditor extends HTMLElement {
     }
 
     // ── Long-press actions (`thumb_actions`, #243) ──
+    const favoriteForm = this.shadowRoot.querySelector("#favorite-settings");
+    if (favoriteForm) {
+      const fields = favoriteForm.elements;
+      fields.mode.addEventListener("change", () => {
+        fields.settings.hidden = fields.mode.value !== "media_path";
+        fields.settings.disabled = fields.settings.hidden;
+      });
+      favoriteForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const error = favoriteForm.querySelector("[role=alert]");
+        try {
+          if (fields.mode.value === "local") {
+            const next = { ...this._config };
+            delete next.favorites;
+            this._config = next;
+            this._fire();
+          } else {
+            const cfg = { mode: "media_path", normal_prefix: fields.normal_prefix.value.trim(),
+              saved_prefix: fields.saved_prefix.value.trim() };
+            for (const key of ["save_action", "restore_action"]) {
+              const options = JSON.parse(fields[key + "_options"].value || "{}");
+              if (!options || Array.isArray(options) || typeof options !== "object")
+                throw new Error("Action options must be a JSON object.");
+              cfg[key] = { ...options, perform_action: fields[key].value.trim() };
+            }
+            normalizeConfig({ ...this._config, favorites: cfg });
+            this._set("favorites", cfg);
+          }
+          error.textContent = "";
+          this._scheduleRender();
+        } catch (err) {
+          error.textContent = err.message;
+        }
+      });
+    }
     const _getThumbActions = () =>
       Array.isArray(this._config.thumb_actions) ? this._config.thumb_actions.map((a) => ({ ...a })) : [];
     const _setThumbActions = (arr, rerender) => {
@@ -4582,6 +4618,26 @@ class CameraGalleryCardEditor extends HTMLElement {
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
     const taLabel = (txt) => `<div style="font-size:0.75em;opacity:0.6;margin-bottom:2px;">${txt}</div>`;
+    const favorites = this._config.favorites;
+    const pathMode = favorites?.mode === "media_path";
+    const favoriteSettings = `
+      <form id="favorite-settings" class="row">
+        <label>Favorite storage
+          <select class="ed-input" name="mode">
+            <option value="local">Local browser</option><option value="media_path" ${pathMode ? "selected" : ""}>Media path</option>
+          </select>
+        </label>
+        <fieldset name="settings" ${pathMode ? "" : "hidden disabled"}>
+          ${[["normal_prefix", "Normal media-source prefix"], ["saved_prefix", "Saved media-source prefix"]].map(([key, label]) =>
+            `<label>${label}<input class="ed-input" name="${key}" required value="${escTa(favorites?.[key])}"></label>`).join("")}
+          ${[["save_action", "Save"], ["restore_action", "Restore"]].map(([key, label]) => {
+            const { perform_action, ...options } = favorites?.[key] || {};
+            return `<label>${label} action<input class="ed-input" name="${key}" required placeholder="domain.service" value="${escTa(perform_action)}"></label>
+              <label>${label} options (JSON: data, target, confirmation)<textarea class="ed-input" name="${key}_options" rows="3">${escTa(JSON.stringify(options, null, 2))}</textarea></label>`;
+          }).join("")}
+        </fieldset>
+        <div role="alert"></div><button type="submit">Apply favorite settings</button>
+      </form>`;
     const thumbActionsBody = `
         <div class="row">
           <div class="desc">Extra entries in the long-press (right-click) menu of a thumbnail. Each one calls a Home Assistant action with details of the pressed item, for example a script that archives the clip. In <b>Data</b> you can use <code>{path}</code>, <code>{media_id}</code>, <code>{url}</code> and <code>{filename}</code>; they are filled in per item.</div>
@@ -4647,6 +4703,7 @@ class CameraGalleryCardEditor extends HTMLElement {
           ${v2Collapsible("display",  "Display",  true,  displayBody,  "mdi:image-outline")}
           ${v2Collapsible("playback", "Playback", false, playbackBody, "mdi:play-circle-outline")}
           ${v2Collapsible("controls", "Controls", hasPillOverrides, pillsBody, "mdi:tune-vertical")}
+          ${v2Collapsible("favorites", "Favorites", pathMode, favoriteSettings, "mdi:star")}
           ${v2Collapsible("thumbactions", "Long-press actions", thumbActions.length > 0, thumbActionsBody, "mdi:dots-horizontal")}
         </div>
       `;

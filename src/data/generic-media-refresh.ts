@@ -51,10 +51,12 @@ type Verification = {
   work: Work;
   verify: VerifyListing;
   accepted: boolean;
+  publishDuringMutation: boolean;
 };
 type Commit = (listing: DayListing) => boolean;
 
 interface Options {
+  canPublishBackground?: (() => boolean) | undefined;
   roots: readonly string[];
   format: PathFormat;
   browse: BrowseFn;
@@ -170,14 +172,18 @@ export class GenericMediaRefresh {
   private _disposed = false;
   private readonly _checks = new Set<Verification>();
 
-  async verify(scope: MediaRefreshScope, verify: VerifyListing): Promise<boolean> {
+  async verify(
+    scope: MediaRefreshScope,
+    verify: VerifyListing,
+    publishDuringMutation = true
+  ): Promise<boolean> {
     const dates = new Set(scope.dayKeys);
     const work: Work = new Map(
       this._scopeRoots(scope).map((root) => [root, { poll: !dates.size, dates: new Set(dates) }])
     );
     if (!work.size || this._disposed) return false;
     this._supersede();
-    const check = { work, verify, accepted: false };
+    const check = { work, verify, accepted: false, publishDuringMutation };
     this._checks.add(check);
     try {
       await this._schedule([], [], false);
@@ -349,7 +355,10 @@ export class GenericMediaRefresh {
     let incomplete = false;
     let accepted = true;
     const commit: Commit = (listing) => {
-      if (!check) return true;
+      if (!check) {
+        accepted = this._options.canPublishBackground?.() ?? true;
+        return accepted;
+      }
       const observed: MediaObservation = (id) => {
         const root = [...work.keys()]
           .filter((r) => id.startsWith(r.replace(/\/+$/, "") + "/"))
@@ -366,7 +375,9 @@ export class GenericMediaRefresh {
         return true;
       };
       check.accepted = !incomplete && check.verify(observed, listing);
-      accepted = check.accepted;
+      accepted =
+        check.accepted &&
+        (check.publishDuringMutation || (this._options.canPublishBackground?.() ?? true));
       return accepted;
     };
     const browse: BrowseFn = async (id) => {

@@ -307,10 +307,7 @@ const ptzActionPair = object({
  * placeholders (`{path}`, `{media_id}`, `{url}`, `{filename}`) — see
  * `src/data/thumb-actions.ts`.
  */
-const thumbAction = object({
-  refresh_media: optional(boolean()),
-  name: nonEmptyString,
-  icon: optional(string()),
+const mediaActionFields = {
   perform_action: refine(nonEmptyString, "perform_action", (v) =>
     /^\s*[a-z0-9_]+\.[a-z0-9_]+\s*$/i.test(v)
       ? true
@@ -319,7 +316,28 @@ const thumbAction = object({
   data: optional(record(string(), unknownValue())),
   target: optional(record(string(), unknownValue())),
   confirmation: optional(union([boolean(), object({ text: optional(string()) })])),
+};
+const thumbAction = object({
+  refresh_media: optional(boolean()),
+  name: nonEmptyString,
+  icon: optional(string()),
+  ...mediaActionFields,
 });
+const mediaPrefix = refine(
+  nonEmptyString,
+  "media-source folder",
+  (value) => /^media-source:\/\/[^/\s]+\/[^?#]+$/.test(value) && value === value.trim()
+);
+const favorites = union([
+  object({ mode: enums(["local"]) }),
+  object({
+    mode: enums(["media_path"]),
+    normal_prefix: mediaPrefix,
+    saved_prefix: mediaPrefix,
+    save_action: object(mediaActionFields),
+    restore_action: object(mediaActionFields),
+  }),
+]);
 
 /**
  * Per-direction overrides. Each is optional — directions without an
@@ -640,6 +658,7 @@ export const cameraGalleryCardConfigStruct = type({
   // Extra long-press menu entries that call an HA action with the pressed
   // item's details (#243). Optional (not defaulted) so an unset config
   // round-trips without gaining the key.
+  favorites: optional(favorites),
   thumb_actions: optional(array(thumbAction)),
 
   // ─── Object filters ────────────────────────────────────────

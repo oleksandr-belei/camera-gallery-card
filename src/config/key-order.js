@@ -104,6 +104,7 @@ export const CGC_CONFIG_KEY_ORDER = [
   "delete_service",
   "frigate_delete_service",
   // ─── Thumbnail menu ───
+  "favorites",
   "thumb_actions",
   // ─── Advanced ───
   "debug_enabled",

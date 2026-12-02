@@ -230,6 +230,7 @@ export interface InputConfig {
   delete_service?: string;
 
   // ─── Thumbnail menu ────────────────────────────────────────
+  favorites?: CameraGalleryCardConfig["favorites"];
   thumb_actions?: {
     refresh_media?: boolean;
     name: string;
@@ -937,6 +938,23 @@ function isLiveOnlyConfig(config: CameraGalleryCardConfig): boolean {
  * card error overlay surfaces the user's mistake.
  */
 function assertRequiredFields(config: CameraGalleryCardConfig): void {
+  const fav = config.favorites;
+  if (fav?.mode === "media_path") {
+    if (fav.normal_prefix.replace(/\/+$/, "") === fav.saved_prefix.replace(/\/+$/, "")) {
+      throw new Error("camera-gallery-card: favorites folder prefixes must be different");
+    }
+    if (
+      config.source_mode === "sensor" ||
+      !config.path_datetime_format ||
+      config.media_sources.some((root) => root.startsWith("media-source://reolink/")) ||
+      (config.frigate_url &&
+        config.media_sources.some((root) => root.startsWith("media-source://frigate/")))
+    ) {
+      throw new Error(
+        "camera-gallery-card: media_path favorites require browsable media folders and path_datetime_format"
+      );
+    }
+  }
   // Live-only kiosk configs (issue #169) skip both the per-source-mode
   // checks and the path_datetime_format requirement — nothing to group.
   if (isLiveOnlyConfig(config)) return;
