@@ -178,6 +178,50 @@ describe("MediaSourceClient.resolve", () => {
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
+  it("shares an in-flight request and fences late results after retirement", async () => {
+    const replies: Array<(value: { url: string }) => void> = [];
+    hass.registerWs(
+      "media_source/resolve_media",
+      () => new Promise((resolve) => replies.push(resolve))
+    );
+    const old = client.resolve(id);
+    expect(client.resolve(id)).toBe(old);
+    client.retireFile(id);
+    const current = client.resolve(id);
+    expect(replies).toHaveLength(2);
+    replies[0]!({ url: "/expired" });
+    expect(await old).toBe("");
+    expect(client.resolve(id)).toBe(current);
+    replies[1]!({ url: "/fresh" });
+    expect(await current).toBe("/fresh");
+    expect(client.getUrlCache().get(id)).toBe("/fresh");
+  });
+
+  it("shares a rejected resolve, retries, and ignores a rejection from an old configuration", async () => {
+    let rejectOld!: (error: Error) => void;
+    const handler = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectOld = reject;
+          })
+      )
+      .mockRejectedValueOnce(new Error("temporary failure"))
+      .mockResolvedValueOnce({ url: "/fresh" });
+    hass.registerWs("media_source/resolve_media", handler);
+    const old = client.resolve(id);
+    client.clearForNewRoots();
+    const failed = client.resolve(id);
+    expect(client.resolve(id)).toBe(failed);
+    expect(await failed).toBe("");
+    expect(await client.resolve(id)).toBe("/fresh");
+    rejectOld(new Error("old failure"));
+    expect(await old).toBe("");
+    expect(client.isResolveFailed(id)).toBe(false);
+    expect(handler).toHaveBeenCalledTimes(3);
+  });
+
   it("latches into resolveFailed when the WS rejects", async () => {
     hass.registerWs("media_source/resolve_media", () => {
       throw new Error("nope");

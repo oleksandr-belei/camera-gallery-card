@@ -308,6 +308,7 @@ const ptzActionPair = object({
  * `src/data/thumb-actions.ts`.
  */
 const thumbAction = object({
+  refresh_media: optional(boolean()),
   name: nonEmptyString,
   icon: optional(string()),
   perform_action: refine(nonEmptyString, "perform_action", (v) =>

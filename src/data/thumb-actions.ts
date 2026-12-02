@@ -21,6 +21,7 @@ import { toFsPath } from "./sensor-source";
 
 /** One configured menu action, as validated by `structs.ts`. */
 export interface ThumbActionConfig {
+  refresh_media?: boolean;
   name: string;
   icon?: string | undefined;
   perform_action: string;

@@ -903,6 +903,15 @@ export class PosterCacheClient {
   /** Drop a cached thumbnail. Used when the underlying file is confirmed
    * missing (HTTP 404, MediaError) so a deleted file's stale cached thumb
    * stops being rendered. */
+  retireFile(url: string, id: string): void {
+    this._ensureAborts.get(url)?.abort();
+    this._posterQueue = this._posterQueue.filter((queued) => queued !== url);
+    this._posterQueued.delete(url);
+    this._posterAttempts.delete(url);
+    this.dropCachedThumb(url, id);
+    if (url !== id) this.dropCachedThumb(url);
+  }
+
   dropCachedThumb(displayUrl: string, stableKey?: string): void {
     const key = this._lsKey(stableKey ?? displayUrl);
     const prev = this._posterMirror.get(key);
